@@ -70,4 +70,3 @@ daemons over the alias: the far side's peer pipe is reached through sshd's
 stream-local forwarding, which OpenSSH for Windows opens as a named pipe. It
 rewrites sshd's configuration and this account's ssh_config, so never run it
 on a machine you keep.
-

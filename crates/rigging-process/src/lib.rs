@@ -18,7 +18,7 @@ pub mod probe;
 pub mod scan_cache;
 pub mod sibling;
 #[cfg(windows)]
-pub use account::current_user_sid;
+pub use account::{current_user_sid, owner_sid};
 pub use lines::CommandLines;
 pub use sibling::resolve_sibling_binary;
 

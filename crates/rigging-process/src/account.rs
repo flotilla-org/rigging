@@ -1,10 +1,17 @@
 //! The Windows account this process runs as.
 
-use std::{io, ptr};
+use std::{
+    io,
+    os::windows::io::{AsHandle, AsRawHandle},
+    ptr,
+};
 
 use windows_sys::Win32::{
     Foundation::{CloseHandle, HANDLE, LocalFree},
-    Security::{Authorization::ConvertSidToStringSidW, GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser},
+    Security::{
+        Authorization::{ConvertSidToStringSidW, GetSecurityInfo, SE_KERNEL_OBJECT},
+        GetTokenInformation, OWNER_SECURITY_INFORMATION, PSID, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    },
     System::Threading::{GetCurrentProcess, OpenProcessToken},
 };
 
@@ -34,9 +41,44 @@ fn token_user_sid(token: HANDLE) -> io::Result<String> {
     }
     // SAFETY: GetTokenInformation filled the buffer with a TOKEN_USER.
     let user = unsafe { &*buffer.as_ptr().cast::<TOKEN_USER>() };
+    // SAFETY: the SID points into `buffer`, alive here.
+    unsafe { sid_text(user.User.Sid) }
+}
+
+/// The string SID of the account that owns the kernel object `handle` refers
+/// to. The handle needs read-control access.
+pub fn owner_sid(handle: &impl AsHandle) -> io::Result<String> {
+    let mut owner: PSID = ptr::null_mut();
+    let mut descriptor = ptr::null_mut();
+    // SAFETY: `owner` points into `descriptor`, which the call allocates.
+    let status = unsafe {
+        GetSecurityInfo(
+            handle.as_handle().as_raw_handle(),
+            SE_KERNEL_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    if status != 0 {
+        return Err(io::Error::from_raw_os_error(status as i32));
+    }
+    // SAFETY: `owner` is valid while `descriptor` is, which is freed once after.
+    let sid = unsafe { sid_text(owner) };
+    // SAFETY: allocated by GetSecurityInfo.
+    unsafe { LocalFree(descriptor) };
+    sid
+}
+
+/// # Safety
+/// `sid` must point to a valid SID.
+unsafe fn sid_text(sid: PSID) -> io::Result<String> {
     let mut text = ptr::null_mut();
-    // SAFETY: the SID points into `buffer`, alive here; `text` is allocated by the call.
-    if unsafe { ConvertSidToStringSidW(user.User.Sid, &mut text) } == 0 {
+    // SAFETY: the caller vouches for `sid`; `text` is allocated by the call.
+    if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: `text` is a NUL-terminated UTF-16 string, freed once after reading.

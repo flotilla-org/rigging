@@ -52,7 +52,7 @@ mod platform {
 mod platform {
     use std::{ffi::OsString, io, mem, path::Path, ptr, time::Duration};
 
-    use rigging_process::current_user_sid;
+    use rigging_process::{current_user_sid, owner_sid};
     use tokio::{
         net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions},
         time::sleep,
@@ -63,6 +63,7 @@ mod platform {
             Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1},
             PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
         },
+        Storage::FileSystem::SECURITY_IDENTIFICATION,
     };
 
     use crate::ByteStream;
@@ -73,7 +74,8 @@ mod platform {
     const BUSY_RETRY: Duration = Duration::from_millis(10);
     const BUSY_ATTEMPTS: u32 = 100;
 
-    /// Grants this account, and nobody else, everything on the pipe.
+    /// Grants this account, and nobody else, everything on the pipe, and
+    /// names it the owner, which is what clients check.
     struct Security(PSECURITY_DESCRIPTOR);
 
     // SAFETY: the descriptor is read-only after creation and freed once.
@@ -83,7 +85,13 @@ mod platform {
 
     impl Security {
         fn own_account() -> io::Result<Self> {
-            let sddl: Vec<u16> = format!("D:P(A;;GA;;;{})", current_user_sid()?).encode_utf16().chain(Some(0)).collect();
+            let sddl: Vec<u16> = {
+                let sid = current_user_sid()?;
+                format!("O:{sid}D:P(A;;GA;;;{sid})")
+            }
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
             let mut descriptor = ptr::null_mut();
             // SAFETY: `sddl` is NUL-terminated; the descriptor is allocated by the call.
             if unsafe {
@@ -122,7 +130,9 @@ mod platform {
         }
     }
 
-    /// A named pipe that keeps one instance waiting for the next client.
+    /// A named pipe that keeps one instance waiting for the next client. That
+    /// instance holds the name, so later instances never join a pipe that
+    /// someone else made after the first.
     pub struct LocalListener {
         name: OsString,
         security: Security,
@@ -159,11 +169,22 @@ mod platform {
         }
     }
 
+    /// Only a pipe this account owns: another account could make the name
+    /// first. The server may learn who connects, but never act as them.
     pub(super) async fn connect(path: &Path) -> io::Result<ByteStream> {
         let mut attempts = 0;
         loop {
-            match ClientOptions::new().open(path) {
-                Ok(client) => return Ok(Box::new(client)),
+            match ClientOptions::new().security_qos_flags(SECURITY_IDENTIFICATION).open(path) {
+                Ok(client) => {
+                    let owner = owner_sid(&client)?;
+                    if owner != current_user_sid()? {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            format!("{} belongs to another account, {owner}", path.display()),
+                        ));
+                    }
+                    return Ok(Box::new(client));
+                }
                 Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) && attempts < BUSY_ATTEMPTS => attempts += 1,
                 Err(error) => return Err(error),
             }

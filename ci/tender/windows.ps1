@@ -7,6 +7,10 @@
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 
+if ($env:GITHUB_ACTIONS -ne 'true') {
+    throw 'windows.ps1 reconfigures sshd and ssh for this account; it runs only on a CI runner'
+}
+
 if (-not (Get-Service sshd -ErrorAction SilentlyContinue)) {
     Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0 | Out-Null
 }
