@@ -19,6 +19,8 @@ use std::{
 };
 
 use rigging_ssh::Target as SshTarget;
+#[cfg(windows)]
+use rigging_stream::local;
 use rigging_stream::local::LocalListener;
 use tokio::{
     io::copy_bidirectional,
@@ -255,8 +257,18 @@ fn choose(current: Option<&Carrier>, candidates: &[Candidate<'_>]) -> Option<usi
 #[derive(Clone)]
 enum Target {
     Refuse,
-    Peer { adapter: SshTender, session: Session },
-    Authority { policy: MemoryTender, session: Session },
+    Peer {
+        adapter: SshTender,
+        session: Session,
+    },
+    Authority {
+        policy: MemoryTender,
+        session: Session,
+    },
+    /// This instance's own publication, straight to its Local Endpoint: on
+    /// Windows, where a pipe cannot be linked to another.
+    #[cfg(windows)]
+    Own(PathBuf),
 }
 
 enum Endpoint {
@@ -531,10 +543,12 @@ fn place(bound: &mut Bound, id: &PublicationId, link: Option<PathBuf>, target: T
     }
 }
 
-/// Make the Binding's pipe a listener serving `target`. A listener already in
-/// place keeps serving, now toward its new target.
+/// Make the Binding's pipe a listener serving `target`, or straight to `link`,
+/// this instance's own Local Endpoint, which no pipe can be linked to. A
+/// listener already in place keeps serving, now toward its new target.
 #[cfg(windows)]
-fn place(bound: &mut Bound, id: &PublicationId, _link: Option<PathBuf>, target: Target) -> io::Result<()> {
+fn place(bound: &mut Bound, id: &PublicationId, link: Option<PathBuf>, target: Target) -> io::Result<()> {
+    let target = link.map_or(target, Target::Own);
     match &bound.endpoint {
         Some(Endpoint::Listener { target: current, .. }) => *current.lock().expect("target lock") = target,
         None => {
@@ -559,6 +573,8 @@ async fn serve(mut listener: LocalListener, id: PublicationId, target: Arc<Mutex
                 Target::Refuse => return,
                 Target::Peer { adapter, session } => adapter.connect(&session, &id).await,
                 Target::Authority { policy, session } => policy.connect(&session, &id).await,
+                #[cfg(windows)]
+                Target::Own(endpoint) => local::connect(&endpoint).await.map_err(|_| crate::Error::Unavailable),
             };
             if let Ok(mut remote) = remote {
                 let _ = copy_bidirectional(&mut local, &mut remote).await;

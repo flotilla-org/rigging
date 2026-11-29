@@ -149,7 +149,10 @@ asks for a Binding, and binding never starts anything on either side.
   local socket, the Binding is a symbolic link to that socket, with nothing
   in between, so it has exactly the socket's own access control; the
   publisher is this account. When the publication is withdrawn or taken over,
-  the link gives way to a listener. Other publications hosted here, such as a granted helper's, are
+  the link gives way to a listener. A pipe cannot be linked to another, so on
+  Windows the Binding's own pipe carries each connection straight to the
+  published endpoint, without the authority, and admits this account alone.
+  Other publications hosted here, such as a granted helper's, are
   served through this instance's authority.
 - **Others.** A listener at the path opens each connection's stream into the
   publisher as it arrives. While the publication is unavailable, withdrawn or
