@@ -200,12 +200,12 @@ pub async fn main() -> Result<(), String> {
         }
         Command::Path(identity) => {
             let path = paths::binding_path(&runtime, &PublicationId::new(identity.scope, identity.name));
-            if path.as_os_str().len() > paths::MAX_SOCKET_PATH {
-                eprintln!(
-                    "warning: {} is longer than a Unix socket path may be ({} bytes); the runtime directory is too deep",
-                    path.display(),
-                    paths::MAX_SOCKET_PATH
-                );
+            if path.as_os_str().len() > paths::MAX_ENDPOINT {
+                #[cfg(unix)]
+                let what = "a Unix socket path may be";
+                #[cfg(windows)]
+                let what = "a pipe name may be";
+                eprintln!("warning: {} is longer than {what} ({}); the runtime directory is too deep", path.display(), paths::MAX_ENDPOINT);
             }
             show(json, &path, || path.display().to_string())
         }

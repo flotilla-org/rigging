@@ -141,8 +141,10 @@ asks for a Binding, and binding never starts anything on either side.
 - **Where.** A Binding's Local Endpoint is
   `tender_types::paths::binding_path(runtime, id)`: `runtime/b/<scope>,<name>`
   with every byte outside `[a-z0-9._-]` written `%XX`, or `~` and a hash
-  when that would pass the 103-byte socket-path limit. Clients compute it;
-  `tender path` prints it and `GET /v1/bindings` lists it.
+  when that would pass the 103-byte socket-path limit. On Windows it is the
+  pipe `<runtime>\b\<scope>,<name>`, hashed past a pipe name's 256
+  characters. Clients compute it; `tender path` prints it and
+  `GET /v1/bindings` lists it.
 - **Own publications.** When this instance publishes the identity from a
   local socket, the Binding is a symbolic link to that socket, with nothing
   in between, so it has exactly the socket's own access control; the
@@ -177,7 +179,8 @@ asks for a Binding, and binding never starts anything on either side.
   `binding_grace_seconds` in `config.toml` (a minute by default, which covers
   a move), and is then removed. Publishing the identity again brings it back
   at the same computed path.
-- Bindings belong to a running daemon: it clears `runtime/b` at start.
+- Bindings belong to a running daemon: it clears `runtime/b` at start. A
+  pipe ends with the daemon that made it.
 
 ### The `tender` command
 

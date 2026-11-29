@@ -6,19 +6,22 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{self, Permissions},
     io,
-    os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
-    process,
     sync::{Arc, Mutex},
     time::Duration,
 };
+#[cfg(unix)]
+use std::{
+    fs::{self, Permissions},
+    os::unix::fs::{PermissionsExt, symlink},
+    process,
+};
 
 use rigging_ssh::Target as SshTarget;
+use rigging_stream::local::LocalListener;
 use tokio::{
     io::copy_bidirectional,
-    net::UnixListener,
     select, spawn,
     sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
     task::JoinHandle,
@@ -104,16 +107,20 @@ impl Bindings {
         local: Watch,
         grace: Duration,
     ) -> io::Result<Self> {
-        let directory = paths::bindings_dir(runtime);
         // Bindings belong to a running daemon; a previous run's are stale.
         // The daemon has already checked that the runtime directory is this
         // user's own and private, so nobody else can plant what is removed.
-        match fs::remove_dir_all(&directory) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-            _ => {}
+        // Pipes end with the process that made them, leaving nothing to clear.
+        #[cfg(unix)]
+        {
+            let directory = paths::bindings_dir(runtime);
+            match fs::remove_dir_all(&directory) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+                _ => {}
+            }
+            fs::create_dir(&directory)?;
+            fs::set_permissions(&directory, Permissions::from_mode(0o700))?;
         }
-        fs::create_dir(&directory)?;
-        fs::set_permissions(&directory, Permissions::from_mode(0o700))?;
         // Unbounded: senders are the followers and the local watch, each one
         // snapshot per change, and the Binder drains every pending event
         // before each rebind, so the backlog stays at a few snapshots.
@@ -255,6 +262,7 @@ enum Target {
 enum Endpoint {
     /// The publication is this instance's own: the path is a symbolic link
     /// to its socket, with nothing in between.
+    #[cfg(unix)]
     Link(PathBuf),
     Listener {
         target: Arc<Mutex<Target>>,
@@ -276,6 +284,7 @@ impl Drop for Bound {
         if let Some(Endpoint::Listener { task, .. }) = &self.endpoint {
             task.abort();
         }
+        #[cfg(unix)]
         let _ = fs::remove_file(&self.path);
     }
 }
@@ -486,6 +495,7 @@ impl Binder {
 
 /// Make the Binding's path a link to `link`, or a listener serving `target`.
 /// A listener already in place keeps serving, now toward `target`.
+#[cfg(unix)]
 fn place(bound: &mut Bound, id: &PublicationId, link: Option<PathBuf>, target: Target) -> io::Result<()> {
     match (&bound.endpoint, link) {
         (Some(Endpoint::Link(current)), Some(link)) if current == &link => Ok(()),
@@ -510,8 +520,7 @@ fn place(bound: &mut Bound, id: &PublicationId, link: Option<PathBuf>, target: T
                 Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
                 _ => {}
             }
-            let listener = UnixListener::bind(&bound.path)?;
-            fs::set_permissions(&bound.path, Permissions::from_mode(0o600))?;
+            let listener = LocalListener::bind(&bound.path)?;
             let shared = Arc::new(Mutex::new(target));
             let task = spawn(serve(listener, id.clone(), shared.clone()));
             if let Some(Endpoint::Listener { task, .. }) = bound.endpoint.replace(Endpoint::Listener { target: shared, task }) {
@@ -522,11 +531,27 @@ fn place(bound: &mut Bound, id: &PublicationId, link: Option<PathBuf>, target: T
     }
 }
 
+/// Make the Binding's pipe a listener serving `target`. A listener already in
+/// place keeps serving, now toward its new target.
+#[cfg(windows)]
+fn place(bound: &mut Bound, id: &PublicationId, _link: Option<PathBuf>, target: Target) -> io::Result<()> {
+    match &bound.endpoint {
+        Some(Endpoint::Listener { target: current, .. }) => *current.lock().expect("target lock") = target,
+        None => {
+            let listener = LocalListener::bind(&bound.path)?;
+            let shared = Arc::new(Mutex::new(target));
+            let task = spawn(serve(listener, id.clone(), shared.clone()));
+            bound.endpoint = Some(Endpoint::Listener { target: shared, task });
+        }
+    }
+    Ok(())
+}
+
 /// Each connection opens its stream into the publisher as it arrives; while
 /// the Binding has no live carrier it is closed at once, with no bytes.
-async fn serve(listener: UnixListener, id: PublicationId, target: Arc<Mutex<Target>>) {
+async fn serve(mut listener: LocalListener, id: PublicationId, target: Arc<Mutex<Target>>) {
     loop {
-        let Ok((mut local, _)) = listener.accept().await else { break };
+        let Ok(mut local) = listener.accept().await else { break };
         let target = target.lock().expect("target lock").clone();
         let id = id.clone();
         spawn(async move {
