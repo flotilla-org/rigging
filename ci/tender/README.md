@@ -55,3 +55,19 @@ discover and render the same session, then deliver new input. The exact service
 log proves neither previous input nor reconnect input was replayed. Test
 subprocess deadlines, child guards and private-daemon teardown bound failures
 and clean up processes.
+
+## Tender on Windows
+
+The `windows-check` job in `.github/workflows/ci.yml` runs `windows.ps1` on a
+disposable Windows runner, after compiling the workspace. The script installs
+and starts OpenSSH for Windows' sshd if the runner lacks it, authorizes a fresh
+key for this administrator account, makes Git Bash sshd's shell, and writes an
+ssh_config alias, `tender-peer`, for `localhost`. It then runs the Local
+Endpoint tests of `rigging-stream`, `rigging-http-serve`, `rigging-paths` and
+`tender-types`, and Tender's library, daemon and Binding tests, with
+`TENDER_TEST_SSH=tender-peer` for the pairing test. That test pairs two
+daemons over the alias: the far side's peer pipe is reached through sshd's
+stream-local forwarding, which OpenSSH for Windows opens as a named pipe. It
+rewrites sshd's configuration and this account's ssh_config, so never run it
+on a machine you keep.
+

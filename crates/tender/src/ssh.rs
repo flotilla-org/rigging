@@ -1183,16 +1183,35 @@ impl Tender for SshTender {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::BTreeSet, fs, io::Write};
+    #[cfg(unix)]
+    use std::fs;
+    use std::{collections::BTreeSet, io::Write};
 
     use tempfile::{TempDir, tempdir};
-    use tokio::{net::UnixStream, spawn, time::Instant};
+    use tokio::{io::duplex, spawn, time::Instant};
 
     use super::*;
     use crate::{Availability, Grant, Label, Scope};
 
+    /// A test's own Local Endpoint: a socket in a private directory, or a pipe
+    /// named after the directory, which no other test shares.
+    fn endpoint(directory: &TempDir, name: &str) -> PathBuf {
+        #[cfg(unix)]
+        return directory.path().join(name);
+        #[cfg(windows)]
+        return PathBuf::from(format!(r"\\.\pipe\tender-test-{}-{name}", directory.path().file_name().expect("name").to_string_lossy()));
+    }
+
+    fn private_directory() -> TempDir {
+        #[cfg(unix)]
+        return tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).tempdir().expect("directory");
+        #[cfg(windows)]
+        return tempdir().expect("directory");
+    }
+
     // Every Binding listener fits in a socket path, however deep the
     // temporary directory: a macOS-length one stays, a deeper one gives way.
+    #[cfg(unix)]
     #[test]
     fn binding_listeners_fit_a_socket_path() {
         let longest = |directory: &TempDir| directory.path().join("f".repeat(MAX_BINDING_NAME)).as_os_str().len();
@@ -1256,7 +1275,7 @@ mod tests {
         let registration = Arc::new(Registration { lease: lease.clone(), incoming: AsyncMutex::new(published.incoming) });
         let incumbent = registration.incoming.lock().await;
         let registrations = Arc::new(Mutex::new(BTreeMap::from([((lease.id.clone(), lease.generation), registration.clone())])));
-        let (mut client, server) = UnixStream::pair().expect("transport pair");
+        let (mut client, server) = duplex(64 * 1024);
         let authority = policy.clone();
         let server_identity = host.clone();
         let links = Links::new(server_identity.clone(), mpsc::unbounded_channel().0);
@@ -1283,7 +1302,7 @@ mod tests {
         let trusted = Identity::generate();
         policy.trust_intermediary(trusted.fingerprint()).expect("host policy");
         for (relay, admitted) in [(trusted, true), (Identity::generate(), false)] {
-            let (mut client, server) = UnixStream::pair().expect("transport pair");
+            let (mut client, server) = duplex(64 * 1024);
             let links = Links::new(host.clone(), mpsc::unbounded_channel().0);
             let pending = spawn(serve(Box::new(server), host.clone(), policy.clone(), Arc::new(Mutex::new(BTreeMap::new())), None, links));
             client_handshake(&mut client, &relay, &host.fingerprint()).await.expect("authenticate relay");
@@ -1302,13 +1321,13 @@ mod tests {
     // route is replaced, without waiting out the longest backoff.
     #[tokio::test(start_paused = true)]
     async fn lost_watch_retries_at_once_on_a_replaced_route() {
-        let directory = tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).tempdir().expect("directory");
+        let directory = private_directory();
         let host = Identity::from_secret([1; 32]);
         let caller = Identity::from_secret([2; 32]);
         let session = Session { caller: caller.fingerprint(), pinned_host: host.fingerprint(), via: None };
         let policy = MemoryTender::new(host.fingerprint());
         policy.allow_browse(caller.fingerprint()).expect("host policy");
-        let first = directory.path().join("first");
+        let first = endpoint(&directory, "first");
         let server = Server::bind(first.clone(), host.clone(), policy.clone()).expect("first listener");
         let client = SshTender::new(first, host.fingerprint(), vec![caller]).expect("client");
         let mut watch = client.watch(&session).await.expect("watch");
@@ -1318,7 +1337,7 @@ mod tests {
         assert!(watch.recv().await.expect("route lost").is_empty());
         // Failed retries back the watch off to its longest delay.
         sleep(RETRY_LONGEST * 4).await;
-        let second = directory.path().join("second");
+        let second = endpoint(&directory, "second");
         let _server = Server::bind(second.clone(), host, policy).expect("second listener");
         client.replace_route(second);
         let replaced = Instant::now();
@@ -1327,12 +1346,12 @@ mod tests {
     }
 
     // Both cancellation sources interrupt even the maximum outage backoff;
-    // the real Unix pair models the registration channel, not application data.
+    // an in-memory pair models the registration channel, not application data.
     #[tokio::test]
     async fn maximum_publisher_backoff_remains_cancellable() {
         for cause in ["owner", "registration"] {
             let (sender, receiver) = mpsc::unbounded_channel();
-            let (mut registration, remote) = UnixStream::pair().expect("registration pair");
+            let (mut registration, remote) = duplex(64 * 1024);
             let paused = spawn(async move { pause_publisher_retry(&sender, &mut registration, Duration::from_secs(8)).await });
             match cause {
                 "owner" => drop(receiver),

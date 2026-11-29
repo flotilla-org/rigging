@@ -651,21 +651,44 @@ pub async fn serve(paths: Paths) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use tempfile::Builder;
-    use tokio::net::UnixListener;
+    use rigging_stream::local::LocalListener;
+    use tempfile::{Builder, TempDir};
 
     use super::*;
     use crate::Label;
+
+    struct Root(PathBuf);
+
+    impl EnvVars for Root {
+        fn get(&self, key: &str) -> Option<String> {
+            (key == "TENDER_ROOT").then(|| self.0.to_string_lossy().into_owned())
+        }
+    }
+
+    /// A daemon's directories under a root of its own, as `TENDER_ROOT` gives.
+    fn root() -> (TempDir, Paths) {
+        let mut builder = Builder::new();
+        builder.prefix("td-");
+        #[cfg(unix)]
+        builder.permissions(Permissions::from_mode(0o700));
+        let root = builder.tempdir().expect("root");
+        let paths = Paths::from_env(&Root(root.path().to_owned())).expect("paths");
+        (root, paths)
+    }
+
+    /// A Local Endpoint for a service of the test's own, below the root's runtime.
+    fn endpoint(paths: &Paths) -> PathBuf {
+        paths.runtime.join("service")
+    }
 
     // A publish that lands while maintenance waits for the state lock survives
     // it: maintenance compares against the authority as of holding the lock.
     #[tokio::test]
     async fn maintenance_keeps_a_concurrent_publish() {
-        let root = Builder::new().prefix("td-").permissions(Permissions::from_mode(0o700)).tempdir().expect("root");
-        let paths = Paths { config: root.path().join("config"), state: root.path().join("state"), runtime: root.path().join("runtime") };
+        let (_root, paths) = root();
+        let endpoint = endpoint(&paths);
         let daemon = Daemon::start(paths).await.expect("start");
-        let endpoint = root.path().join("service");
-        let _listener = UnixListener::bind(&endpoint).expect("service");
+        let _listener = LocalListener::bind(&endpoint).expect("service");
         let id = PublicationId::new("vessel/scope", "service");
         let request = PublishEndpoint { id: id.clone(), label: Label("echo".into()), display: String::new(), endpoint, audience: None };
         let inner = daemon.inner.clone();
@@ -687,10 +710,9 @@ mod tests {
     // longest probe backoff.
     #[tokio::test(start_paused = true)]
     async fn reserved_publication_goes_live_once_its_endpoint_answers() {
-        let root = Builder::new().prefix("td-").permissions(Permissions::from_mode(0o700)).tempdir().expect("root");
-        let paths = Paths { config: root.path().join("config"), state: root.path().join("state"), runtime: root.path().join("runtime") };
+        let (_root, paths) = root();
+        let endpoint = endpoint(&paths);
         let daemon = Daemon::start(paths).await.expect("start");
-        let endpoint = root.path().join("service");
         let id = PublicationId::new("vessel/scope", "service");
         let request = PublishEndpoint {
             id: id.clone(),
@@ -705,7 +727,7 @@ mod tests {
 
         // Probes that find nothing back off to the longest delay.
         sleep(RECOVERY_LONGEST * 4).await;
-        let _listener = UnixListener::bind(&endpoint).expect("service");
+        let _listener = LocalListener::bind(&endpoint).expect("service");
         let answered = Instant::now();
         let live = |snapshot: &[Publication]| {
             snapshot.iter().any(|publication| publication.id == id && publication.availability == Availability::Available)

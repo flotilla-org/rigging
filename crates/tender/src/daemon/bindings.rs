@@ -721,14 +721,22 @@ mod tests {
     // grace runs out, with nothing else happening.
     #[tokio::test(start_paused = true)]
     async fn an_ending_binding_goes_when_its_grace_runs_out() {
-        let runtime = tempfile::Builder::new().prefix("tb-").permissions(Permissions::from_mode(0o700)).tempdir().expect("runtime");
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("tb-");
+        #[cfg(unix)]
+        builder.permissions(Permissions::from_mode(0o700));
+        let directory = builder.tempdir().expect("runtime");
+        #[cfg(unix)]
+        let runtime = directory.path().to_owned();
+        #[cfg(windows)]
+        let runtime = PathBuf::from(format!(r"\\.\pipe\tender-test-{}", directory.path().file_name().expect("name").to_string_lossy()));
         let identity = Identity::from_secret([1; 32]);
         let policy = MemoryTender::new(identity.fingerprint());
         let (local, own) = unbounded_channel();
         let grace = Duration::from_secs(60);
         let server = crate::ssh::Server::in_process(identity.clone(), policy.clone()).expect("server");
         let bindings =
-            Bindings::start(runtime.path(), identity, policy, server.links().clone(), Endpoints::default(), own, grace).expect("bindings");
+            Bindings::start(&runtime, identity, policy, server.links().clone(), Endpoints::default(), own, grace).expect("bindings");
         local.send(vec![publication(Availability::Available)]).expect("binder follows");
         settled("the publication is bound", || bindings.bindings().len() == 1).await;
         local.send(vec![publication(Availability::Withdrawn)]).expect("binder follows");
