@@ -31,7 +31,7 @@ use crate::{
     links::Links,
     memory::MemoryTender,
     paths,
-    ssh::{Forward, Identity, SshTender, UnixDial},
+    ssh::{Forward, Identity, LocalDial, SshTender},
     until,
 };
 
@@ -561,7 +561,7 @@ async fn link(fingerprint: Fingerprint, route: PeerRoute, links: Links, events: 
                     (forward.socket().to_owned(), Some(forward))
                 }
             };
-            let dial: Arc<dyn Dial> = Arc::new(UnixDial(socket));
+            let dial: Arc<dyn Dial> = Arc::new(LocalDial(socket));
             let link = links.connect(dial, &fingerprint).await.map_err(|error| format!("{error:?}"))?;
             Ok::<_, String>((link, forward))
         }

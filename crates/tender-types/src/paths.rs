@@ -1,5 +1,7 @@
-//! Where an account's Tender sockets live, so a client finds its daemon and
-//! computes a Binding's Local Endpoint without asking for it.
+//! Where an account's Tender Local Endpoints live, so a client finds its
+//! daemon and computes a Binding's Local Endpoint without asking for it. On
+//! Unix they are sockets in a directory; on Windows, named pipes whose names
+//! share a prefix.
 
 use std::{
     fmt::Write,
@@ -8,9 +10,11 @@ use std::{
 
 #[cfg(unix)]
 use libc::geteuid;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use rigging_paths::runtime_dir as user_runtime_dir;
-#[cfg(unix)]
+#[cfg(windows)]
+use rigging_process::current_user_sid;
+#[cfg(any(unix, windows))]
 use rigging_process::{EnvVars, ProcessEnvVars};
 use sha2::{Digest, Sha256};
 
@@ -29,8 +33,17 @@ pub fn runtime_dir(env: &dyn EnvVars) -> Result<PathBuf, String> {
     user_runtime_dir("tender", unsafe { geteuid() }, env)
 }
 
+/// The account's pipe-name prefix: `rigging-paths`' one for `tender`, keyed
+/// on this process's user SID, so every process of the account finds the
+/// same one.
+#[cfg(windows)]
+pub fn runtime_dir(env: &dyn EnvVars) -> Result<PathBuf, String> {
+    let sid = current_user_sid().map_err(|error| format!("this process's account: {error}"))?;
+    user_runtime_dir("tender", &sid, env)
+}
+
 /// [`runtime_dir`] from this process's environment.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub fn runtime_dir_from_env() -> Result<PathBuf, String> {
     runtime_dir(&ProcessEnvVars)
 }

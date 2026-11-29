@@ -6,3 +6,12 @@ The shared `RawStream: AsyncRead + AsyncWrite + Unpin + Send` trait and
 types directly. Stream routing, framing, connection identity and transport
 ownership stay with consumers. `rigging-ssh` exercises the types against real
 OpenSSH channels, including half-close and backpressure.
+
+`local` holds Local Endpoints for this account alone: `LocalListener::bind`
+and `local::connect`. On Unix it is a socket made 0600, which belongs in a
+private directory. On Windows it is a named pipe whose access control grants
+this account's SID everything and nobody else anything, which refuses
+clients on other machines, and which is created as the pipe's first instance,
+so a name anyone already holds fails with `AddrInUse`. A listener keeps one
+instance waiting; a client that finds every instance busy tries again for
+about a second.

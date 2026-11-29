@@ -76,10 +76,17 @@ Shutdown futures stop new accepts and drain HTTP requests; applications manage
 upgraded sessions and any shutdown deadline themselves.
 
 Linux uses tokio's SO_PEERCRED implementation. macOS uses its getpeereid
-implementation; PID is optional and must never be assumed available. This crate
-currently exposes its serving interface on Unix only. Windows named pipes,
-blocking runtimes, HTTP clients, and project-specific authorization remain
-outside this crate.
+implementation; PID is optional and must never be assumed available. Blocking
+runtimes, HTTP clients, and project-specific authorization remain outside this
+crate.
+
+On Windows, `PipeServer::bind(name)` creates a named pipe, such as
+`\\.\pipe\my-service`, through `rigging_stream::local`: its access control
+admits only the current account, and never a client on another machine. A
+pipe name that already exists, whoever holds it, fails with `AddrInUse`; no
+name is reclaimed, since a pipe ends with its process. `serve(router, caller,
+shutdown)` gives every request the one `caller` supplied, because the pipe
+admits nobody else. The Unix and TCP servers are Unix-only.
 
 Connection timeouts and configurable HTTP header limits are not exposed by this
 crate; it uses axum/hyper defaults. Consumers can add request/body limits in router

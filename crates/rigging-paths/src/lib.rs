@@ -1,12 +1,12 @@
 //! Application directories using XDG conventions on every operating system.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod runtime;
 
 use std::path::{Component, Path, PathBuf};
 
 use rigging_process::EnvVars;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub use self::runtime::runtime_dir;
 
 /// Resolved directories. Resolution does not create or inspect directories.
