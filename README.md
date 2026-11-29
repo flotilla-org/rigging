@@ -33,7 +33,7 @@ jackstay, wheelhouse, binnacle and the rest. The rules and their reasons are in
 | Crate | What it is |
 |---|---|
 | `rigging-stream` | Shared Tokio `RawStream` and `ByteStream` types, and Local Endpoints for this account alone: Unix sockets, or named pipes on Windows |
-| `rigging-ssh` | SSH session port with ambient/pinned OpenSSH Unix forwards and exec |
+| `rigging-ssh` | SSH session port with ambient/pinned OpenSSH Unix forwards and exec; on Windows, ambient exec and `ssh -W` streams without a master |
 | `tender` | Publication (scope + name), discovery, Binding and raw-stream contracts, with in-memory and SSH adapters and authenticated relays, and the per-account `tender` daemon with its control API |
 | `tender-types` | Tender's client types: publication identity, Binding state, control API bodies and the identity-to-Local-Endpoint rule; serde and sha2 only |
 | `rigging-http-serve` | Local axum serving on Unix sockets, loopback TCP and Windows named pipes with typed callers and authentication |

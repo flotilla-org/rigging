@@ -161,9 +161,11 @@ asks for a Binding, and binding never starts anything on either side.
 - **Links and routes.** A member's configured `route` is what this instance
   dials: with `route.socket` alone it is on this machine; with `route.ssh` the
   daemon holds an SSH forward (`rigging-ssh`, the operator's ssh_config) to
-  that socket on the member's machine. Either way the daemon holds a link
+  that socket on the member's machine. OpenSSH for Windows has no
+  ControlMaster, so there each stream is its own `ssh -W` to that socket
+  instead (`ssh::SshDial`). Either way the daemon holds a link
   there (see [Links and routes](#links-and-routes)), restored with backoff
-  through a fresh forward. A member is followed over whatever route the
+  through a fresh SSH route. A member is followed over whatever route the
   links have learned to it: a link either end dialed, or a next hop that
   relays, so a member with no configured route, such as a laptop that only
   dials out, is followed over its own link. While no route leads to a member
@@ -211,6 +213,9 @@ there and trusts the far key, dialing it at the destination it paired with.
 The destination need only be reachable one way: both follow each other over
 the link this side holds. `--return DEST` also gives the far side a route
 to dial back. SSH carries the exchange; each side's trust is the other's key.
+The far side runs `tender` through a POSIX shell, as a Unix host's login
+shell is. From Windows each exchange is its own `ssh`, since OpenSSH for
+Windows keeps no master.
 
 Cleat needs no layout from Tender: `cleat attach --socket "$(tender path vessel/<id> cleat/default)"`.
 
@@ -235,11 +240,13 @@ keys with fresh challenges. Every channel authenticates before processing a
 control request; callers cannot send a Session identity assertion to the host.
 
 `ssh::Forward::start(target, remote_socket)` holds a `rigging-ssh` session and
-its stream-local forward (`SshSession::forward_unix`). The `rigging_ssh::Target`
+its stream-local forward (`SshSession::forward_unix`), on Unix. The `rigging_ssh::Target`
 uses ordinary SSH account and ProxyJump configuration, or a pinned host key and
 identity. rigging-ssh runs batch authentication, keeps the forward in a private
 directory and never runs a remote command for it. `Forward::stop` closes only
-that SSH session.
+that SSH session. `ssh::SshDial::start(target, remote_socket)` is a dialer over
+SSH on either platform: through a held `Forward` on Unix, and on Windows a
+fresh `ssh -W` for each stream.
 
 `ssh::SshTender` implements `Tender` over that forward, or over any `Dial`
 (`SshTender::with_dial`). A dialer opens one fresh byte stream toward a named

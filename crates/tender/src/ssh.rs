@@ -717,6 +717,39 @@ impl Forward {
     }
 }
 
+/// Dials the Tender listener on an SSH destination's machine, at `remote`
+/// there. On Unix it holds a [`Forward`] and dials its socket; on Windows,
+/// whose OpenSSH holds no master to forward through, each stream is its own
+/// `ssh -W`. Either way, losing SSH ends the streams it carries.
+pub struct SshDial {
+    #[cfg(unix)]
+    forward: Forward,
+    #[cfg(windows)]
+    session: OpenSsh,
+    #[cfg(windows)]
+    remote: PathBuf,
+}
+
+impl SshDial {
+    /// The target is trusted operator configuration, not publisher input.
+    pub async fn start(target: Target, remote: &Path) -> io::Result<Self> {
+        #[cfg(unix)]
+        return Ok(Self { forward: Forward::start(target, remote).await? });
+        #[cfg(windows)]
+        return Ok(Self { session: OpenSsh::connect(target, OPEN_TIMEOUT).await?, remote: remote.to_owned() });
+    }
+}
+
+#[async_trait]
+impl Dial for SshDial {
+    async fn dial(&self, _: &Fingerprint) -> io::Result<ByteStream> {
+        #[cfg(unix)]
+        return local::connect(self.forward.socket()).await;
+        #[cfg(windows)]
+        return self.session.open_unix(&self.remote).await;
+    }
+}
+
 type BindingMap = BTreeMap<(Fingerprint, PublicationId), Arc<LocalBinding>>;
 type Bindings = Arc<Mutex<BindingMap>>;
 

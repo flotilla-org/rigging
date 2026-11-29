@@ -36,7 +36,7 @@ use crate::{
     links::Links,
     memory::MemoryTender,
     paths,
-    ssh::{Forward, Identity, LocalDial, SshTender},
+    ssh::{Identity, LocalDial, SshDial, SshTender},
     until,
 };
 
@@ -584,7 +584,7 @@ async fn serve(mut listener: LocalListener, id: PublicationId, target: Arc<Mutex
 }
 
 /// Hold a link to one member over its configured route, restoring it with
-/// backoff, through a fresh SSH forward where it has one, whenever it fails.
+/// backoff, through a fresh SSH route where it has one, whenever it fails.
 async fn link(fingerprint: Fingerprint, route: PeerRoute, links: Links, events: UnboundedSender<Event>) {
     let send = |state| events.send(Event::Peer(fingerprint.clone(), PeerUpdate::Link(state))).is_ok();
     let mut delay = RETRY_FIRST;
@@ -593,22 +593,19 @@ async fn link(fingerprint: Fingerprint, route: PeerRoute, links: Links, events: 
             return;
         }
         let attempt = async {
-            let (socket, forward) = match &route.ssh {
-                None => (route.socket.clone(), None),
-                Some(destination) => {
-                    let forward = Forward::start(SshTarget::Ambient { destination: destination.clone() }, &route.socket)
+            let dial: Arc<dyn Dial> = match &route.ssh {
+                None => Arc::new(LocalDial(route.socket.clone())),
+                Some(destination) => Arc::new(
+                    SshDial::start(SshTarget::Ambient { destination: destination.clone() }, &route.socket)
                         .await
-                        .map_err(|error| format!("ssh {destination}: {error}"))?;
-                    (forward.socket().to_owned(), Some(forward))
-                }
+                        .map_err(|error| format!("ssh {destination}: {error}"))?,
+                ),
             };
-            let dial: Arc<dyn Dial> = Arc::new(LocalDial(socket));
-            let link = links.connect(dial, &fingerprint).await.map_err(|error| format!("{error:?}"))?;
-            Ok::<_, String>((link, forward))
+            links.connect(dial, &fingerprint).await.map_err(|error| format!("{error:?}"))
         }
         .await;
         match attempt {
-            Ok((mut link, _forward)) => {
+            Ok(mut link) => {
                 let connected = Instant::now();
                 if !send(LinkState::Up) {
                     return;
