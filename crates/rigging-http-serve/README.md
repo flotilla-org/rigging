@@ -6,8 +6,10 @@ before any route or fallback executes. `C` is a consumer-owned identity type.
 
 ```rust,no_run
 use axum::{Extension, Router, routing::get};
+# #[cfg(unix)]
 use rigging_http_serve::{Caller, TcpServer, UnixServer};
 
+# #[cfg(unix)]
 # async fn example() -> std::io::Result<()> {
 let app = Router::new().route("/", get(|Extension(caller): Extension<Caller>| async move {
     format!("{caller:?}")
@@ -106,7 +108,9 @@ stream. For example, `tokio::io::BufStream` retains inspected bytes when using
 TCP policies are independent of listener ownership:
 
 ```rust,no_run
+# #[cfg(unix)]
 # use rigging_http_serve::TcpServer;
+# #[cfg(unix)]
 # async fn example(tcp: TcpServer, app: axum::Router) -> std::io::Result<()> {
 let policy = tcp.bearer_only_policy::<()>().with_authorities([
     tcp.local_addr()?.to_string(),
