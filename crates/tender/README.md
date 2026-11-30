@@ -163,7 +163,8 @@ asks for a Binding, and binding never starts anything on either side.
   daemon holds an SSH forward (`rigging-ssh`, the operator's ssh_config) to
   that socket on the member's machine. OpenSSH for Windows has no
   ControlMaster, so there each stream is its own `ssh -W` to that socket
-  instead (`ssh::SshDial`). Either way the daemon holds a link
+  instead (`ssh::SshDial`). The member at the far end must run on Unix:
+  OpenSSH for Windows' sshd cannot carry a stream to a named pipe. Either way the daemon holds a link
   there (see [Links and routes](#links-and-routes)), restored with backoff
   through a fresh SSH route. A member is followed over whatever route the
   links have learned to it: a link either end dialed, or a next hop that

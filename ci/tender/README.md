@@ -66,7 +66,8 @@ ssh_config alias, `tender-peer`, for `localhost`. It then runs the Local
 Endpoint tests of `rigging-stream`, `rigging-http-serve`, `rigging-paths` and
 `tender-types`, and Tender's library, daemon and Binding tests, with
 `TENDER_TEST_SSH=tender-peer` for the pairing test. That test pairs two
-daemons over the alias: the far side's peer pipe is reached through sshd's
-stream-local forwarding, which OpenSSH for Windows opens as a named pipe. It
-rewrites sshd's configuration and this account's ssh_config, so never run it
+daemons over the alias, which runs the far `tender` through sshd. No link is
+held over it: OpenSSH for Windows' sshd cannot carry a stream-local channel
+to a named pipe, since it checks the connection as if it were a socket. When
+a test fails, the script prints the tail of sshd's log. It rewrites sshd's configuration and this account's ssh_config, so never run it
 on a machine you keep.

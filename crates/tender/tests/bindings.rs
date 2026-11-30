@@ -261,14 +261,15 @@ async fn pairing_over_ssh_binds_through_a_forward() {
     assert!(round_trip(&path, b"after the outage").await);
 }
 
-// A Windows instance pairs over SSH and binds on named pipes: the near side
-// holds its link to the far peer pipe over `ssh -W`, and each follows the
-// other over it, with no route back. `TENDER_TEST_SSH` names an ssh_config
-// destination that reaches this account on this machine, whose shell is a
-// POSIX one, as CI provisions with OpenSSH for Windows and Git Bash.
+// A Windows instance pairs over OpenSSH for Windows: each instance trusts the
+// other, and the far one has no route back. The link the near one then holds
+// over SSH needs the far sshd to carry a stream to a pipe, which OpenSSH for
+// Windows' sshd cannot, so this machine can only be the near end. `TENDER_TEST_SSH`
+// names an ssh_config destination that reaches this account on this machine,
+// whose shell is a POSIX one, as CI provisions with Git Bash.
 #[cfg(windows)]
 #[tokio::test]
-async fn pairing_over_ssh_binds_on_named_pipes() {
+async fn pairing_over_ssh_trusts_both_ways() {
     let destination =
         env::var("TENDER_TEST_SSH").expect("TENDER_TEST_SSH: an SSH destination reaching this account here, with a POSIX shell");
     let quote = |text: &str| format!("'{}'", text.replace('\'', r"'\''"));
@@ -281,31 +282,19 @@ async fn pairing_over_ssh_binds_on_named_pipes() {
     );
     let pair = ["trust", "pair", &destination, "--name", "far", "--as-name", "near", "--remote-tender", &remote];
     near.cli(&[&pair[..], &["--expect-fingerprint", &far.instance.fingerprint.0]].concat()).await;
-    let far_members = far.cli(&["--json", "trust", "list"]).await;
-    let far_members: Vec<api::TrustedMember> = from_slice(&far_members.stdout).expect("far's group");
+    let far_members: Vec<api::TrustedMember> = from_slice(&far.cli(&["--json", "trust", "list"]).await.stdout).expect("far's group");
+    let near_members: Vec<api::TrustedMember> = from_slice(&near.cli(&["--json", "trust", "list"]).await.stdout).expect("near's group");
     assert_eq!(
         (far_members.len(), &far_members[0].fingerprint, far_members[0].instance.route.as_ref()),
         (1, &near.instance.fingerprint, None),
         "far trusts near, with no route back"
     );
-
-    let service = far.endpoint("echo.sock");
-    let _echo = echo(&service);
-    far.cli(&["publish", "vessel/3", "cleat/default", "--label", "cleat", "--endpoint", service.to_str().expect("path")]).await;
-    let id = PublicationId::new("vessel/3", "cleat/default");
-    eventually("near binds far's publication over SSH", || async {
-        near.binding(&id).await.is_some_and(|binding| matches!(binding.state, BindingState::Available { .. }))
-    })
-    .await;
-    assert!(round_trip(&paths::binding_path(&near.runtime(), &id), b"over ssh").await);
-    let near_service = near.endpoint("echo.sock");
-    let _near_echo = echo(&near_service);
-    near.cli(&["publish", "vessel/3", "http", "--label", "http", "--endpoint", near_service.to_str().expect("path")]).await;
-    let back = PublicationId::new("vessel/3", "http");
-    eventually("far binds near's publication over the link near dialed", || async {
-        round_trip(&paths::binding_path(&far.runtime(), &back), b"the other way").await
-    })
-    .await;
+    let route = near_members[0].instance.route.as_ref().expect("near's route to far");
+    assert_eq!(
+        (near_members.len(), &near_members[0].fingerprint, route.ssh.as_deref(), &route.socket),
+        (1, &far.instance.fingerprint, Some(destination.as_str()), &far.instance.peer_socket),
+        "near trusts far, over SSH to its peer pipe"
+    );
 }
 
 // Instances with no link between them follow and connect to each other
