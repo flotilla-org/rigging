@@ -9,10 +9,12 @@ OpenSSH channels, including half-close and backpressure.
 
 `local` holds Local Endpoints for this account alone: `LocalListener::bind`
 and `local::connect`. On Unix it is a socket made 0600, which belongs in a
-private directory. On Windows it is a named pipe owned by this account's SID,
-whose access control grants that SID everything and nobody else anything, which refuses
-clients on other machines, and which is created as the pipe's first instance,
-so a name anyone already holds fails with `AddrInUse`. A listener keeps one
-instance waiting; a client that finds every instance busy tries again for
-about a second. A client refuses a pipe another account owns, since anyone
-may create a name first, and lets the server identify it but not act as it.
+private directory. On Windows it is a named pipe owned by this account's
+SID, whose access control grants that SID everything and nobody else
+anything, which refuses clients on other machines, and which is created as
+the pipe's first instance, so a name anyone already holds fails with
+`AddrInUse`. A listener keeps two instances waiting, so a client that does
+not retry a busy pipe still finds one; `local::connect` tries a busy pipe
+again for about a second. A client refuses a pipe another account owns,
+since anyone may create a name first, and lets the server identify it but
+not act as it.

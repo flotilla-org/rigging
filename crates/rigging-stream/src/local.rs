@@ -55,6 +55,7 @@ mod platform {
     use rigging_process::{current_user_sid, owner_sid};
     use tokio::{
         net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions},
+        select,
         time::sleep,
     };
     use windows_sys::Win32::{
@@ -130,13 +131,14 @@ mod platform {
         }
     }
 
-    /// A named pipe that keeps one instance waiting for the next client. That
-    /// instance holds the name, so later instances never join a pipe that
-    /// someone else made after the first.
+    /// A named pipe that keeps two instances waiting, so a client that comes
+    /// while one is handed over finds the other: not every client retries a
+    /// busy pipe. The first holds the name, so later instances never join a
+    /// pipe that someone else made.
     pub struct LocalListener {
         name: OsString,
         security: Security,
-        waiting: NamedPipeServer,
+        waiting: [NamedPipeServer; 2],
     }
 
     impl LocalListener {
@@ -146,7 +148,8 @@ mod platform {
         pub fn bind(path: &Path) -> io::Result<Self> {
             let name = path.as_os_str().to_owned();
             let security = Security::own_account()?;
-            let waiting = security.create(&name, true)?;
+            let first = security.create(&name, true)?;
+            let waiting = [first, security.create(&name, false)?];
             Ok(Self { name, security, waiting })
         }
 
@@ -154,14 +157,18 @@ mod platform {
         /// elsewhere waits on the same instance.
         pub async fn accept(&mut self) -> io::Result<ByteStream> {
             loop {
-                match self.waiting.connect().await {
+                let (index, connected) = select! {
+                    connected = self.waiting[0].connect() => (0, connected),
+                    connected = self.waiting[1].connect() => (1, connected),
+                };
+                match connected {
                     Ok(()) => {
                         let next = self.security.create(&self.name, false)?;
-                        return Ok(Box::new(mem::replace(&mut self.waiting, next)));
+                        return Ok(Box::new(mem::replace(&mut self.waiting[index], next)));
                     }
                     // A client that came and went before being accepted.
                     Err(error) if error.raw_os_error() == Some(ERROR_NO_DATA as i32) => {
-                        self.waiting = self.security.create(&self.name, false)?;
+                        self.waiting[index] = self.security.create(&self.name, false)?;
                     }
                     Err(error) => return Err(error),
                 }
