@@ -88,7 +88,10 @@ admits only the current account, and never a client on another machine. A
 pipe name that already exists, whoever holds it, fails with `AddrInUse`; no
 name is reclaimed, since a pipe ends with its process. `serve(router, caller,
 shutdown)` gives every request the one `caller` supplied, because the pipe
-admits nobody else. The Unix and TCP servers are Unix-only.
+admits nobody else. That holds for the server; a client that opens the name
+without checking who owns the pipe, as reqwest's named-pipe connector does,
+reaches whoever created the name first. `rigging_stream::local::connect`
+checks. The Unix and TCP servers are Unix-only.
 
 Connection timeouts and configurable HTTP header limits are not exposed by this
 crate; it uses axum/hyper defaults. Consumers can add request/body limits in router
