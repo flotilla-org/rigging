@@ -41,3 +41,23 @@ async fn one_listener_serves_each_connection() {
     }
     serving.await.expect("listener");
 }
+
+// Shutting down one end's writes reaches the other end, after the bytes
+// written before it, from either side: on a pipe too, which has no half-close.
+#[tokio::test]
+async fn shutdown_reaches_the_other_end() {
+    let directory = tempfile::tempdir().expect("directory");
+    let path = endpoint(&directory, "shutdown");
+    let mut listener = LocalListener::bind(&path).expect("bind");
+    for client_ends in [true, false] {
+        let (accepted, connected) = tokio::join!(listener.accept(), connect(&path));
+        let (server, client) = (accepted.expect("accept"), connected.expect("connect"));
+        let (mut ending, mut reading) = if client_ends { (client, server) } else { (server, client) };
+        ending.write_all(b"last").await.expect("write");
+        ending.shutdown().await.expect("shutdown");
+        let mut bytes = Vec::new();
+        let read = tokio::time::timeout(std::time::Duration::from_secs(5), reading.read_to_end(&mut bytes)).await;
+        read.expect("the end arrives").expect("read");
+        assert_eq!(bytes, b"last");
+    }
+}

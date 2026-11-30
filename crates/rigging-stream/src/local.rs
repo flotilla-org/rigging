@@ -50,10 +50,19 @@ mod platform {
 
 #[cfg(windows)]
 mod platform {
-    use std::{ffi::OsString, io, mem, path::Path, ptr, time::Duration};
+    use std::{
+        ffi::OsString,
+        io, mem,
+        path::Path,
+        pin::Pin,
+        ptr,
+        task::{Context, Poll, ready},
+        time::Duration,
+    };
 
     use rigging_process::{current_user_sid, owner_sid};
     use tokio::{
+        io::{AsyncRead, AsyncWrite, ReadBuf},
         net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions},
         select,
         time::sleep,
@@ -164,7 +173,7 @@ mod platform {
                 match connected {
                     Ok(()) => {
                         let next = self.security.create(&self.name, false)?;
-                        return Ok(Box::new(mem::replace(&mut self.waiting[index], next)));
+                        return Ok(Box::new(Pipe(Some(mem::replace(&mut self.waiting[index], next)))));
                     }
                     // A client that came and went before being accepted.
                     Err(error) if error.raw_os_error() == Some(ERROR_NO_DATA as i32) => {
@@ -190,12 +199,51 @@ mod platform {
                             format!("{} belongs to another account, {owner}", path.display()),
                         ));
                     }
-                    return Ok(Box::new(client));
+                    return Ok(Box::new(Pipe(Some(client))));
                 }
                 Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) && attempts < BUSY_ATTEMPTS => attempts += 1,
                 Err(error) => return Err(error),
             }
             sleep(BUSY_RETRY).await;
+        }
+    }
+
+    /// One end of a pipe connection. A pipe has no half-close, so shutting
+    /// down writes closes the end: otherwise the other end, such as a service
+    /// behind a proxy whose client has gone, would never see one. Reads then
+    /// find the end too.
+    struct Pipe<T>(Option<T>);
+
+    impl<T: AsyncRead + Unpin> AsyncRead for Pipe<T> {
+        fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+            match self.0.as_mut() {
+                Some(pipe) => Pin::new(pipe).poll_read(cx, buf),
+                None => Poll::Ready(Ok(())),
+            }
+        }
+    }
+
+    impl<T: AsyncWrite + Unpin> AsyncWrite for Pipe<T> {
+        fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+            match self.0.as_mut() {
+                Some(pipe) => Pin::new(pipe).poll_write(cx, buf),
+                None => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
+            }
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            match self.0.as_mut() {
+                Some(pipe) => Pin::new(pipe).poll_flush(cx),
+                None => Poll::Ready(Ok(())),
+            }
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            if let Some(pipe) = self.0.as_mut() {
+                ready!(Pin::new(pipe).poll_flush(cx))?;
+            }
+            self.0 = None;
+            Poll::Ready(Ok(()))
         }
     }
 }
