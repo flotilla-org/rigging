@@ -720,7 +720,8 @@ impl Forward {
 /// Dials the Tender listener on an SSH destination's machine, at `remote`
 /// there. On Unix it holds a [`Forward`] and dials its socket; on Windows,
 /// whose OpenSSH holds no master to forward through, each stream is its own
-/// `ssh -W`. Either way, losing SSH ends the streams it carries.
+/// `ssh -W`. Either way, losing SSH ends the streams it carries, which is how
+/// a link over it learns of the loss.
 pub struct SshDial {
     #[cfg(unix)]
     forward: Forward,
@@ -793,6 +794,7 @@ struct LocalBinding {
 impl Drop for LocalBinding {
     fn drop(&mut self) {
         self.task.abort();
+        // A pipe ends with the listener's handles; a socket's file stays.
         #[cfg(unix)]
         let _ = std::fs::remove_file(&self.path);
     }
