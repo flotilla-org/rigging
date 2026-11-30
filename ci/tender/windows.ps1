@@ -30,7 +30,13 @@ icacls.exe $authorized /inheritance:r /grant 'Administrators:F' /grant 'SYSTEM:F
 
 New-Item -Path 'HKLM:\SOFTWARE\OpenSSH' -Force | Out-Null
 New-ItemProperty -Path 'HKLM:\SOFTWARE\OpenSSH' -Name DefaultShell -Value (Join-Path $env:ProgramFiles 'Git\bin\bash.exe') -PropertyType String -Force | Out-Null
+# sshd writes its sshd_config on first start. Its log, to read on failure,
+# then goes to a file; the settings lead, since the file ends in a Match block.
 Start-Service sshd
+$sshdConfig = Join-Path $programData 'sshd_config'
+$sshdLog = Join-Path $programData 'logs\sshd.log'
+Set-Content -Encoding ascii $sshdConfig ("SyslogFacility LOCAL0`nLogLevel DEBUG`n" + (Get-Content -Raw $sshdConfig))
+Restart-Service sshd
 
 & (Join-Path $openssh 'ssh-keyscan.exe') -t ed25519 localhost 2>$null | Set-Content -Encoding ascii (Join-Path $dot 'known_hosts')
 @"
@@ -51,4 +57,7 @@ $PSNativeCommandUseErrorActionPreference = $false
 cargo test --locked --no-fail-fast -p rigging-stream -p rigging-http-serve -p rigging-paths -p tender-types
 $crates = $LASTEXITCODE
 cargo test --locked --no-fail-fast -p tender --lib --test daemon --test bindings
-if ($crates -ne 0 -or $LASTEXITCODE -ne 0) { exit 1 }
+if ($crates -ne 0 -or $LASTEXITCODE -ne 0) {
+    if (Test-Path $sshdLog) { Get-Content $sshdLog -Tail 300 }
+    exit 1
+}
