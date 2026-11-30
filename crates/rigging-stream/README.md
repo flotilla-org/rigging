@@ -18,4 +18,5 @@ not retry a busy pipe still finds one; `local::connect` tries a busy pipe
 again for about a second. A client refuses a pipe another account owns,
 since anyone may create a name first, and lets the server identify it but
 not act as it. A pipe has no half-close: shutting down a stream's writes
-closes that end, so whoever is at the other end sees it go.
+closes that end, so whoever is at the other end sees it go, and nothing
+the other end sends after that is read.
