@@ -17,7 +17,8 @@ On Windows, OpenSSH has no ControlMaster, so its `OpenSsh` holds no master:
 `connect` only checks an ambient destination (a pinned target is
 `Unsupported`), and each operation runs its own `ssh`, which authenticates
 afresh. `exec` and `exec_with_input` behave as on Unix. `open_unix` carries one
-stream over `ssh -W <path>`, ending when the stream drops; a Windows pipe name
+stream over `ssh -W <path>`, ending when the stream drops, with ssh's errors on
+this process's stderr; a Windows pipe name
 is written with forward slashes there, since OpenSSH reads a `-W` target as a
 path only when it holds one. `forward_unix` and `listen_unix` are
 `Unsupported`, and `closed` never completes.

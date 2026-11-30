@@ -108,7 +108,8 @@ impl SshSession for OpenSsh {
             .arg(&self.destination)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            // The stream only ends when ssh fails; why goes to this process's stderr.
+            .stderr(Stdio::inherit())
             .spawn()?;
         let stdin = child.stdin.take().expect("stdin is piped");
         let stdout = child.stdout.take().expect("stdout is piped");
