@@ -46,5 +46,9 @@ Host tender-peer
 # Tender runs `ssh` from PATH; it is OpenSSH for Windows', not Git's.
 $env:PATH = "$openssh;$env:PATH"
 $env:TENDER_TEST_SSH = 'tender-peer'
-cargo test --locked -p rigging-stream -p rigging-http-serve -p rigging-paths -p tender-types
-cargo test --locked -p tender --lib --test daemon --test bindings
+# Run every suite before failing, so one run reports every failure.
+$PSNativeCommandUseErrorActionPreference = $false
+cargo test --locked --no-fail-fast -p rigging-stream -p rigging-http-serve -p rigging-paths -p tender-types
+$crates = $LASTEXITCODE
+cargo test --locked --no-fail-fast -p tender --lib --test daemon --test bindings
+if ($crates -ne 0 -or $LASTEXITCODE -ne 0) { exit 1 }

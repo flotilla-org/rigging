@@ -116,17 +116,19 @@ mod tests {
             ("STATE", ".local/state", "state"),
             ("CACHE", ".cache", "cache"),
         ];
+        // Absolute on both platforms: Windows needs a drive.
+        let xdg_base = if cfg!(windows) { "C:/xdg" } else { "/xdg" };
         let mut expected = Vec::new();
         let mut missing_home = false;
         for (category, default, directory) in categories {
             let xdg = tc.draw(gs::booleans());
             if xdg {
-                vars.insert(format!("XDG_{category}_HOME"), format!("/xdg/{directory}"));
+                vars.insert(format!("XDG_{category}_HOME"), format!("{xdg_base}/{directory}"));
             }
             expected.push(if root {
                 PathBuf::from("/root").join(directory)
             } else if xdg {
-                PathBuf::from("/xdg").join(directory).join(app)
+                PathBuf::from(xdg_base).join(directory).join(app)
             } else {
                 missing_home |= !home;
                 PathBuf::from("/home/test").join(default).join(app)
