@@ -365,7 +365,9 @@ async fn accepting_a_member_keeps_its_route() {
 async fn corrected_route_restarts_following() {
     let host = Node::start("").await;
     let viewer = Node::start("").await;
-    host.trust(&viewer).await;
+    // With no route of the host's own, no link of the host's gives the viewer
+    // a way there: only the viewer's configured route does.
+    host.cli(&["trust", "add", &viewer.instance.key.0, "--name", "viewer"]).await;
     let wrong = viewer.endpoint("nowhere");
     viewer.cli(&["trust", "add", &host.instance.key.0, "--socket", wrong.to_str().expect("path")]).await;
     eventually("the wrong route is unreachable", || async {
