@@ -12,7 +12,7 @@ use std::{
     collections::BTreeMap,
     io,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 #[cfg(unix)]
 use std::{
@@ -33,6 +33,12 @@ use crate::{ByteStream, api::Caller};
 
 type Open = Arc<Mutex<BTreeMap<PathBuf, Caller>>>;
 
+/// The map holds no invariant a panic could break, so a poisoned lock is
+/// still good, and an entry dropping while a panic unwinds never aborts.
+fn open(open: &Open) -> MutexGuard<'_, BTreeMap<PathBuf, Caller>> {
+    open.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 #[derive(Clone)]
 pub(super) struct Callers {
     #[cfg(unix)]
@@ -50,7 +56,7 @@ pub(super) struct Entry {
 /// waits on anything else, so neither holds up the runtime.
 impl Drop for Entry {
     fn drop(&mut self) {
-        self.open.lock().expect("callers lock").remove(&self.socket);
+        open(&self.open).remove(&self.socket);
         #[cfg(unix)]
         let _ = fs::remove_file(&self.socket);
     }
@@ -79,7 +85,7 @@ impl Callers {
 
     /// The caller behind an open connection, by its client socket.
     pub(super) fn get(&self, socket: &Path) -> Option<Caller> {
-        self.open.lock().expect("callers lock").get(socket).cloned()
+        open(&self.open).get(socket).cloned()
     }
 
     /// Connect to `endpoint` from a client socket of its own, recorded as
@@ -87,9 +93,15 @@ impl Callers {
     /// path not fit, the connection goes unrecorded rather than failing.
     #[cfg(unix)]
     pub(super) async fn connect(&self, endpoint: &Path, caller: Caller) -> io::Result<(ByteStream, Option<Entry>)> {
-        let mut token = [0; 8];
-        OsRng.fill_bytes(&mut token);
-        let socket = self.directory.join(token.iter().map(|byte| format!("{byte:02x}")).collect::<String>());
+        let socket = loop {
+            let mut token = [0; 8];
+            OsRng.fill_bytes(&mut token);
+            let socket = self.directory.join(token.iter().map(|byte| format!("{byte:02x}")).collect::<String>());
+            // A token already in use would take over an open connection's record.
+            if !open(&self.open).contains_key(&socket) {
+                break socket;
+            }
+        };
         let client = UnixSocket::new_stream()?;
         if socket.as_os_str().len() > MAX_SOCKET_PATH {
             tracing::warn!(socket = %socket.display(), "client socket path too long; this connection's caller is not recorded");
@@ -98,7 +110,7 @@ impl Callers {
         // Recorded before the connection opens, so the service never asks
         // before the answer is there; the entry exists before the socket
         // does, so nothing is left behind if either step fails.
-        self.open.lock().expect("callers lock").insert(socket.clone(), caller);
+        open(&self.open).insert(socket.clone(), caller);
         let entry = Entry { open: self.open.clone(), socket };
         client.bind(&entry.socket)?;
         Ok((Box::new(client.connect(endpoint).await?), Some(entry)))
@@ -132,6 +144,6 @@ mod tests {
         let (_stream, entry) = callers.connect(&endpoint, caller).await.expect("connects");
         let (_service, peer) = listener.accept().await.expect("accept");
         assert!(entry.is_none() && peer.as_pathname().is_none());
-        assert!(callers.open.lock().expect("callers lock").is_empty());
+        assert!(open(&callers.open).is_empty());
     }
 }

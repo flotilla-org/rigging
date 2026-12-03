@@ -178,7 +178,13 @@ async fn a_service_asks_who_is_calling() {
     eventually("a closed connection is unknown", || unknown(&b, &socket)).await;
     assert!(!socket.exists(), "the client socket goes with its connection");
     assert_eq!(b.caller(&other_socket).await.map(|caller| caller.instance), Ok(a.fingerprint()), "the other stays open");
-    drop((other, other_service));
+    // The caller goes first: the service reads to the end, still known, and
+    // its close ends the record.
+    drop(other);
+    let mut other_service = other_service;
+    let mut rest = Vec::new();
+    timeout(Duration::from_secs(10), other_service.read_to_end(&mut rest)).await.expect("end deadline").expect("the caller's close");
+    drop(other_service);
     eventually("the other connection, closed, is unknown", || unknown(&b, &other_socket)).await;
 
     for never in [callers_dir(&b.paths.runtime).join("0000000000000000"), PathBuf::from("/tmp/no such socket"), PathBuf::from("/")] {
