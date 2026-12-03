@@ -98,6 +98,8 @@ fn socket_path(bytes: Vec<u8>) -> Option<PathBuf> {
     Some(OsStr::from_bytes(&bytes).into())
 }
 
+/// No caller is recorded on Windows, so a path that is not UTF-8 is simply
+/// unknown, like any other.
 #[cfg(windows)]
 fn socket_path(bytes: Vec<u8>) -> Option<PathBuf> {
     String::from_utf8(bytes).ok().map(PathBuf::from)
