@@ -46,6 +46,8 @@ pub(super) struct Entry {
     socket: PathBuf,
 }
 
+/// Runs on the pump's task: a map removal and an unlink, neither of which
+/// waits on anything else, so neither holds up the runtime.
 impl Drop for Entry {
     fn drop(&mut self) {
         self.open.lock().expect("callers lock").remove(&self.socket);
@@ -93,16 +95,43 @@ impl Callers {
             tracing::warn!(socket = %socket.display(), "client socket path too long; this connection's caller is not recorded");
             return Ok((Box::new(client.connect(endpoint).await?), None));
         }
-        client.bind(&socket)?;
         // Recorded before the connection opens, so the service never asks
-        // before the answer is there.
+        // before the answer is there; the entry exists before the socket
+        // does, so nothing is left behind if either step fails.
         self.open.lock().expect("callers lock").insert(socket.clone(), caller);
         let entry = Entry { open: self.open.clone(), socket };
+        client.bind(&entry.socket)?;
         Ok((Box::new(client.connect(endpoint).await?), Some(entry)))
     }
 
     #[cfg(windows)]
     pub(super) async fn connect(&self, endpoint: &Path, _: Caller) -> io::Result<(ByteStream, Option<Entry>)> {
         Ok((local::connect(endpoint).await?, None))
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use tempfile::Builder;
+    use tokio::net::UnixListener;
+
+    use super::*;
+    use crate::{Fingerprint, PublicationId};
+
+    // A runtime directory too deep for a client socket still carries the
+    // connection, from no named socket, and records no caller.
+    #[tokio::test]
+    async fn a_client_socket_that_cannot_fit_goes_unrecorded() {
+        let directory = Builder::new().prefix("tk-").tempdir().expect("directory");
+        let runtime = directory.path().join("r".repeat(MAX_SOCKET_PATH));
+        fs::create_dir(&runtime).expect("runtime");
+        let callers = Callers::start(&runtime).expect("callers");
+        let endpoint = directory.path().join("service");
+        let listener = UnixListener::bind(&endpoint).expect("service");
+        let caller = Caller { instance: Fingerprint("a".into()), via: None, publication: PublicationId::new("vessel/1", "x") };
+        let (_stream, entry) = callers.connect(&endpoint, caller).await.expect("connects");
+        let (_service, peer) = listener.accept().await.expect("accept");
+        assert!(entry.is_none() && peer.as_pathname().is_none());
+        assert!(callers.open.lock().expect("callers lock").is_empty());
     }
 }
