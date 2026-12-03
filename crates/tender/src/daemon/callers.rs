@@ -16,6 +16,7 @@ use std::{
 };
 #[cfg(unix)]
 use std::{
+    collections::btree_map,
     fs::{self, Permissions},
     os::unix::fs::PermissionsExt,
 };
@@ -93,24 +94,29 @@ impl Callers {
     /// path not fit, the connection goes unrecorded rather than failing.
     #[cfg(unix)]
     pub(super) async fn connect(&self, endpoint: &Path, caller: Caller) -> io::Result<(ByteStream, Option<Entry>)> {
-        let socket = loop {
-            let mut token = [0; 8];
-            OsRng.fill_bytes(&mut token);
-            let socket = self.directory.join(token.iter().map(|byte| format!("{byte:02x}")).collect::<String>());
-            // A token already in use would take over an open connection's record.
-            if !open(&self.open).contains_key(&socket) {
-                break socket;
-            }
-        };
+        let name = |token: [u8; 8]| self.directory.join(token.iter().map(|byte| format!("{byte:02x}")).collect::<String>());
         let client = UnixSocket::new_stream()?;
-        if socket.as_os_str().len() > MAX_SOCKET_PATH {
-            tracing::warn!(socket = %socket.display(), "client socket path too long; this connection's caller is not recorded");
+        if name([0; 8]).as_os_str().len() > MAX_SOCKET_PATH {
+            tracing::warn!(directory = %self.directory.display(), "client socket path too long; this connection's caller is not recorded");
             return Ok((Box::new(client.connect(endpoint).await?), None));
         }
         // Recorded before the connection opens, so the service never asks
         // before the answer is there; the entry exists before the socket
-        // does, so nothing is left behind if either step fails.
-        open(&self.open).insert(socket.clone(), caller);
+        // does, so nothing is left behind if either step fails. A token
+        // already in use is drawn again, under the same lock, so an open
+        // connection's record is never replaced.
+        let socket = {
+            let mut open = open(&self.open);
+            loop {
+                let mut token = [0; 8];
+                OsRng.fill_bytes(&mut token);
+                if let btree_map::Entry::Vacant(vacant) = open.entry(name(token)) {
+                    let socket = vacant.key().clone();
+                    vacant.insert(caller);
+                    break socket;
+                }
+            }
+        };
         let entry = Entry { open: self.open.clone(), socket };
         client.bind(&entry.socket)?;
         Ok((Box::new(client.connect(endpoint).await?), Some(entry)))
