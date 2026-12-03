@@ -1,7 +1,9 @@
 //! `GET /v1/events`: the daemon's state, then each change to it, as one
 //! long-lived sequence. The feed reads the whole state again whenever the
 //! authority or the Bindings say it may have changed, and sends what
-//! differs, so changes in quick succession may arrive as one.
+//! differs, so changes in quick succession may arrive as one. Events are
+//! built only as the client reads, so a slow client holds no backlog: keep
+//! it so, with no queue in front of the feed.
 
 use std::{
     collections::{BTreeMap, VecDeque},
