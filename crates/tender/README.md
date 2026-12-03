@@ -182,7 +182,8 @@ the caller sent.
   publication, so a client that reconnects and sees a new epoch publishes
   again.
 - Liveness is the links': a member goes unreachable when its link closes,
-  such as on SSH keepalive. The feed adds no heartbeat.
+  such as on SSH keepalive. The feed adds no heartbeat and may stay quiet for
+  a long time, so a client must not set a read timeout on it.
 
 ### Eager Bindings
 

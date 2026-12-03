@@ -58,6 +58,8 @@ pub(super) fn feed(inner: &Arc<Inner>, encoding: Encoding) -> impl Stream<Item =
         let event = feed.next().await?;
         match feed.encoding.encode_item(&event) {
             Ok(bytes) => Some((Ok(bytes), feed)),
+            // These types always encode; should one not, the feed ends
+            // rather than send a gap.
             Err(error) => {
                 tracing::warn!(%error, "cannot encode an event; ending the feed");
                 None
