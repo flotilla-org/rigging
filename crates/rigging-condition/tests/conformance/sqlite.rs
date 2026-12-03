@@ -2,7 +2,7 @@
 //! with an indexed column per scalar field, a child table per list or map,
 //! and a `strings` table for interned columns.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rigging_condition::{Checked, Column, ColumnMap, Condition, InternTable, Param, Path, Truth, Type, Value};
 use rusqlite::{Connection, params_from_iter, types::Value as Sql};
@@ -186,24 +186,7 @@ pub fn run(case: &Case, checked: &Checked<Condition>) {
         }
     }
 
-    // Each interned field is also run as never NULL, over the rows that hold it.
-    let required: Vec<Path> =
-        storage.iter().filter(|(_, entry)| matches!(entry, Storage::Interned { .. })).map(|(path, _)| path.clone()).collect();
-    let held: Vec<String> = required
-        .iter()
-        .map(|path| match &storage[path] {
-            Storage::Interned { name } => format!("t.{name} IS NOT NULL"),
-            _ => unreachable!(),
-        })
-        .collect();
-    let columns_for_plan = columns.clone();
-    let mut required_columns = columns.clone();
-    for path in &required {
-        if let Some(Column::Interned { expr, strings }) = required_columns.remove(path) {
-            required_columns.insert(path.clone(), Column::RequiredInterned { expr, strings });
-        }
-    }
-    let result = checked.to_sql(&Columns(columns));
+    let result = checked.to_sql(&Columns(columns.clone()));
     if let Some(error) = spec.get("error") {
         assert_eq!(result.as_ref().map_err(|e| e.code()).err(), error.as_str(), "{}: {result:?}", case.name);
         return;
@@ -218,42 +201,7 @@ pub fn run(case: &Case, checked: &Checked<Condition>) {
     let got: Vec<i64> = statement.query_map(params_from_iter(params.clone()), |r| r.get(0)).unwrap().map(Result::unwrap).collect();
     assert_eq!(got, keep, "{}: SQLite keeps exactly the T rows of {query}", case.name);
 
-    if !required.is_empty() {
-        let (text, params) = checked.to_sql(&Columns(required_columns)).unwrap_or_else(|e| panic!("{}: required: {e}", case.name));
-        let params: Vec<Sql> = params.iter().map(sql_param).collect();
-        let query = format!("SELECT id FROM t WHERE {} AND ({text}) ORDER BY id", held.join(" AND "));
-        let mut statement = db.prepare(&query).unwrap_or_else(|e| panic!("{}: {e} in {query}", case.name));
-        let got: Vec<i64> = statement.query_map(params_from_iter(params.clone()), |r| r.get(0)).unwrap().map(Result::unwrap).collect();
-        let holding = format!("SELECT id FROM t WHERE {} ORDER BY id", held.join(" AND "));
-        let holding: Vec<i64> = db.prepare(&holding).unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
-        let kept: Vec<i64> = keep.iter().copied().filter(|id| holding.contains(id)).collect();
-        assert_eq!(got, kept, "{}: with never-NULL interned cells, SQLite keeps exactly the T rows holding them of {query}", case.name);
-        // One comparison of a never-NULL interned cell searches an index whose columns lead with a
-        // fixed column and then the cell, as a record's kind and name are indexed.
-        let compared = match &**checked {
-            Condition::Compare { field, op: rigging_condition::Relop::Eq, .. }
-            | Condition::In { field, .. }
-            | Condition::Under { field, .. } => Some(&field.path),
-            _ => None,
-        };
-        if let Some(path) = compared.filter(|path| required.contains(path)) {
-            db.execute_batch("CREATE TABLE r(k INTEGER NOT NULL, c INTEGER NOT NULL, UNIQUE(k, c));").unwrap();
-            let strings = match &columns_for_plan[path] {
-                Column::Interned { strings, .. } => strings.clone(),
-                other => panic!("{}: {other:?}", case.name),
-            };
-            let only = Columns(BTreeMap::from([(path.clone(), Column::RequiredInterned { expr: "r.c".into(), strings })]));
-            let (text, params) = checked.to_sql(&only).unwrap_or_else(|e| panic!("{}: {e}", case.name));
-            let params: Vec<Sql> = params.iter().map(sql_param).collect();
-            let mut explain = db.prepare(&format!("EXPLAIN QUERY PLAN SELECT rowid FROM r WHERE k = 0 AND ({text})")).unwrap();
-            let details: Vec<String> = explain.query_map(params_from_iter(params), |r| r.get(3)).unwrap().map(Result::unwrap).collect();
-            assert!(
-                details.iter().any(|line| line.contains("(k=? AND c=?)")),
-                "{}: a never-NULL interned cell is searched by its index: {details:?}",
-                case.name
-            );
-        }
-    }
+    run_required(case, checked, &db, &storage, &columns, &keep);
 
     if let Some(plan) = spec.get("plan") {
         let mut explain = db.prepare(&format!("EXPLAIN QUERY PLAN SELECT id FROM t WHERE {text}")).unwrap();
@@ -261,4 +209,61 @@ pub fn run(case: &Case, checked: &Checked<Condition>) {
         let expected: Vec<&str> = plan.as_array().unwrap().iter().map(|line| line.as_str().unwrap()).collect();
         assert_eq!(details, expected, "{}: query plan of {query}", case.name);
     }
+}
+
+/// Runs `case` again with each interned field as a never-NULL cell, over the rows that hold it:
+/// SQLite keeps exactly the T rows among them. One comparison of such a cell searches an index
+/// whose columns lead with a fixed column and then the cell, as a record's kind and name are
+/// indexed.
+fn run_required(
+    case: &Case,
+    checked: &Checked<Condition>,
+    db: &Connection,
+    storage: &BTreeMap<Path, Storage>,
+    columns: &BTreeMap<Path, Column>,
+    keep: &[i64],
+) {
+    let mut held = Vec::new();
+    let mut required = columns.clone();
+    for (path, entry) in storage {
+        let Storage::Interned { name } = entry else { continue };
+        held.push(format!("t.{name} IS NOT NULL"));
+        if let Some(Column::Interned { expr, strings }) = required.remove(path) {
+            required.insert(path.clone(), Column::RequiredInterned { expr, strings });
+        }
+    }
+    if held.is_empty() {
+        return;
+    }
+    let held = held.join(" AND ");
+    let (text, params) = checked.to_sql(&Columns(required.clone())).unwrap_or_else(|e| panic!("{}: required: {e}", case.name));
+    let params: Vec<Sql> = params.iter().map(sql_param).collect();
+    let query = format!("SELECT id FROM t WHERE {held} AND ({text}) ORDER BY id");
+    let mut statement = db.prepare(&query).unwrap_or_else(|e| panic!("{}: {e} in {query}", case.name));
+    let got: Vec<i64> = statement.query_map(params_from_iter(params), |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+    let mut holding = db.prepare(&format!("SELECT id FROM t WHERE {held}")).unwrap();
+    let holding: BTreeSet<i64> = holding.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+    let kept: Vec<i64> = keep.iter().copied().filter(|id| holding.contains(id)).collect();
+    assert_eq!(got, kept, "{}: with never-NULL interned cells, SQLite keeps exactly the T rows holding them of {query}", case.name);
+
+    let compared = match &**checked {
+        Condition::Compare { field, op: rigging_condition::Relop::Eq, .. }
+        | Condition::In { field, .. }
+        | Condition::Under { field, .. } => &field.path,
+        _ => return,
+    };
+    let Some(Column::RequiredInterned { strings, .. }) = required.remove(compared) else { return };
+    // `run` opens a database for each case, so `r` is new here.
+    db.execute_batch("CREATE TABLE r(k INTEGER NOT NULL, c INTEGER NOT NULL, UNIQUE(k, c));").unwrap();
+    let only = Columns(BTreeMap::from([(compared.clone(), Column::RequiredInterned { expr: "r.c".into(), strings })]));
+    let (text, params) = checked.to_sql(&only).unwrap_or_else(|e| panic!("{}: {e}", case.name));
+    let params: Vec<Sql> = params.iter().map(sql_param).collect();
+    let mut explain = db.prepare(&format!("EXPLAIN QUERY PLAN SELECT rowid FROM r WHERE k = 0 AND ({text})")).unwrap();
+    let details: Vec<String> = explain.query_map(params_from_iter(params), |r| r.get(3)).unwrap().map(Result::unwrap).collect();
+    // Plan text is the bundled SQLite's, pinned with rusqlite; a bump may reword it.
+    assert!(
+        details.iter().any(|line| line.contains("(k=? AND c=?)")),
+        "{}: a never-NULL interned cell is searched by its index: {details:?}",
+        case.name
+    );
 }

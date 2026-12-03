@@ -40,7 +40,9 @@ pub enum Column {
     Interned { expr: String, strings: InternTable },
     /// An [`Column::Interned`] cell that is never NULL, such as a record's
     /// name. A comparison is then membership alone, which lets SQLite search
-    /// an index on the cell.
+    /// an index on the cell. The store guarantees it, as with `NOT NULL` in
+    /// its schema: a NULL cell here makes `!=` and `!` keep a row the
+    /// evaluator leaves unknown.
     RequiredInterned { expr: String, strings: InternTable },
     /// A list in a child table: `member` is a boolean expression of one
     /// element parameter, such as
@@ -145,10 +147,8 @@ impl<C: ColumnMap> Translator<'_, C> {
             Condition::Not(inner) => format!("NOT ({})", self.condition(inner)?),
             Condition::Bool(b) => if *b { "1" } else { "0" }.to_owned(),
             Condition::Has(path) => match self.column(path)? {
-                Column::Value { expr, .. } | Column::Interned { expr, .. } | Column::RequiredInterned { expr, .. } => {
-                    format!("{expr} IS NOT NULL")
-                }
-                Column::List { .. } | Column::Map { .. } => "1".to_owned(),
+                Column::Value { expr, .. } | Column::Interned { expr, .. } => format!("{expr} IS NOT NULL"),
+                Column::RequiredInterned { .. } | Column::List { .. } | Column::Map { .. } => "1".to_owned(),
             },
             Condition::Field(field) => {
                 let Scalar::Value { expr, .. } = self.scalar(field)? else { return Err(unsupported()) };

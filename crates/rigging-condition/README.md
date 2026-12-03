@@ -135,7 +135,9 @@ never appear in the SQL; each resolves through the store's `ColumnMap` to:
 
 - `Column::Value`: a cell, optionally with a code per enum value;
 - `Column::Interned`: the id of a string in a table with a `UNIQUE(domain, text)` index;
-- `Column::RequiredInterned`: the same, in a cell that is never NULL, such as a record's name;
+- `Column::RequiredInterned`: the same, in a cell the store guarantees is never NULL (`NOT NULL`
+  in its schema), such as a record's name; a NULL there makes `!=` and `!` keep rows the
+  evaluator leaves unknown;
 - `Column::List`, `Column::Map`: a child-table template with one `{}` parameter.
 
 A NULL cell gives NULL wherever the evaluator gives U, so the `WHERE` keeps
