@@ -47,7 +47,8 @@ use crate::runtime::BootClock;
 #[cfg(not(target_os = "linux"))]
 use crate::runtime::ProcessClock;
 use crate::{
-    Availability, ByteStream, Error, Fingerprint, Grant, Label, Lease, Publication, PublicationId, PublishRequest, Scope, Session, Tender,
+    Availability, ByteStream, Error, Fingerprint, Grant, Incoming, Label, Lease, Publication, PublicationId, PublishRequest, Scope,
+    Session, Tender,
     api::{
         BindingEntry, Instance, PeerStatus, PublicationEntry, PublicationList, PublishEndpoint, RouteStatus, TrustedInstance, TrustedMember,
     },
@@ -591,8 +592,8 @@ async fn reachable(endpoint: &Path) -> bool {
 
 /// Carry each accepted stream to the local endpoint. A failed open marks the
 /// publication unavailable; maintenance publishes it again once it answers.
-async fn pump(mut incoming: mpsc::UnboundedReceiver<ByteStream>, endpoint: PathBuf, policy: MemoryTender, session: Session, lease: Lease) {
-    while let Some(mut stream) = incoming.recv().await {
+async fn pump(mut incoming: mpsc::UnboundedReceiver<Incoming>, endpoint: PathBuf, policy: MemoryTender, session: Session, lease: Lease) {
+    while let Some(Incoming { mut stream, .. }) = incoming.recv().await {
         let endpoint = endpoint.clone();
         let policy = policy.clone();
         let session = session.clone();
