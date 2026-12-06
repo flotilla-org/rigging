@@ -31,7 +31,10 @@ pub(crate) struct Shared {
     pub boot_id: String,
     pub registry: Registry,
     pub authority: Authority,
+    /// Offers HTTP/2 and HTTP/1.1.
     pub upstream_tls: Arc<ClientConfig>,
+    /// Offers HTTP/1.1 alone, for upgrades.
+    pub upstream_h1: Arc<ClientConfig>,
     pub allow_loopback: bool,
 }
 
@@ -54,13 +57,16 @@ impl Running {
     pub async fn start(config: &Config) -> io::Result<Self> {
         let provider = Arc::new(ring::default_provider());
         let authority = Authority::load(&config.ca_certificate, &config.ca_key, provider.clone())?;
-        let upstream_tls = upstream_tls(config, provider)?;
+        let upstream = upstream_tls(config, provider)?;
+        let upstream_tls = alpn(&upstream, &[b"h2", b"http/1.1"]);
+        let upstream_h1 = alpn(&upstream, &[b"http/1.1"]);
         let boot_id = Uuid::new_v4().to_string();
         let shared = Arc::new(Shared {
             boot_id: boot_id.clone(),
             registry: Registry::new(config.lease()),
             authority,
             upstream_tls,
+            upstream_h1,
             allow_loopback: config.allow_loopback,
         });
         let listener = TcpListener::bind(config.listen).await?;
@@ -96,7 +102,7 @@ impl Running {
     }
 }
 
-fn upstream_tls(config: &Config, provider: Arc<CryptoProvider>) -> io::Result<Arc<ClientConfig>> {
+fn upstream_tls(config: &Config, provider: Arc<CryptoProvider>) -> io::Result<ClientConfig> {
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     if let Some(path) = &config.upstream_roots {
@@ -104,11 +110,16 @@ fn upstream_tls(config: &Config, provider: Arc<CryptoProvider>) -> io::Result<Ar
             roots.add(certificate.map_err(io::Error::other)?).map_err(io::Error::other)?;
         }
     }
-    let mut tls = ClientConfig::builder_with_provider(provider)
+    let tls = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(io::Error::other)?
         .with_root_certificates(roots)
         .with_no_client_auth();
-    tls.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Ok(Arc::new(tls))
+    Ok(tls)
+}
+
+fn alpn(tls: &ClientConfig, protocols: &[&[u8]]) -> Arc<ClientConfig> {
+    let mut tls = tls.clone();
+    tls.alpn_protocols = protocols.iter().map(|protocol| protocol.to_vec()).collect();
+    Arc::new(tls)
 }

@@ -38,6 +38,11 @@ Each destination a client names has an action:
   `:authority`) and the client's SNI must name the CONNECT's destination
   (else 421), and the client must still name the destination as `terminate`
   (else 403).
+  The destination is offered HTTP/2 and HTTP/1.1; the client is offered
+  HTTP/2 only when the destination chose it, and requests are carried across
+  if the two sides differ. Bodies stream both ways as they arrive. An
+  HTTP/1.1 upgrade (a WebSocket) gets an upstream connection of its own and,
+  once both sides switch, is spliced as bytes.
 - `deny`, and every destination the client does not name: refused.
 
 Either way the upstream is connected before the `CONNECT` is answered, so a

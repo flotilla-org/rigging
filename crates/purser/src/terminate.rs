@@ -9,15 +9,19 @@ use std::{
     time::Duration,
 };
 
-use http::{HeaderMap, HeaderName, Request, Response, header};
+use http::{HeaderMap, HeaderName, HeaderValue, Request, Response, StatusCode, Uri, Version, header};
 use http_body_util::BodyExt;
 use hyper::{
-    body::Incoming, client::conn::http1 as client_http1, server::conn::http1 as server_http1, service::service_fn, upgrade::Upgraded,
+    body::Incoming,
+    client::conn::{http1 as client_http1, http2 as client_http2},
+    server::conn::{http1 as server_http1, http2 as server_http2},
+    service::service_fn,
+    upgrade::Upgraded,
 };
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use purser_types::destination;
 use rustls::pki_types::ServerName;
-use tokio::{net::TcpStream, time::timeout};
+use tokio::{io::copy_bidirectional, net::TcpStream, time::timeout};
 use tokio_rustls::{TlsConnector, client::TlsStream};
 use tracing::{Instrument, field::Empty, info, info_span, warn};
 
@@ -32,12 +36,16 @@ const TLS_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub type Upstream = TlsStream<TcpStream>;
 
+const H2: &[u8] = b"h2";
+
 /// Connects to the destination through the connector and completes TLS
-/// with it, checking its certificate against the destination's name.
-pub async fn connect(shared: &Shared, admission: &Admission, target: &Target) -> Result<Upstream, Refusal> {
+/// with it, checking its certificate against the destination's name and
+/// offering HTTP/2 unless `h1_only`.
+pub async fn connect(shared: &Shared, admission: &Admission, target: &Target, h1_only: bool) -> Result<Upstream, Refusal> {
     let tcp = connector::connect(target, shared.rules(admission)).await?;
     let name = ServerName::try_from(bare(&target.0).to_owned()).map_err(|_| Refusal::BadAuthority)?;
-    match timeout(TLS_TIMEOUT, TlsConnector::from(shared.upstream_tls.clone()).connect(name, tcp)).await {
+    let tls = if h1_only { &shared.upstream_h1 } else { &shared.upstream_tls };
+    match timeout(TLS_TIMEOUT, TlsConnector::from(tls.clone()).connect(name, tcp)).await {
         Ok(Ok(tls)) => Ok(tls),
         Ok(Err(error)) => Err(Refusal::Upstream(tls_error(&error))),
         Err(_) => Err(Refusal::Upstream("connection_timeout")),
@@ -63,14 +71,18 @@ struct Connection {
 }
 
 /// Ends the client's TLS and serves its requests until either side closes.
+/// The client is offered HTTP/2 only when the destination chose it, so
+/// neither side speaks HTTP/2 unless both can.
 pub async fn serve(shared: Arc<Shared>, admission: Admission, target: Target, upgraded: Upgraded, upstream: Upstream) {
+    let alpn =
+        if upstream.get_ref().1.alpn_protocol() == Some(H2) { vec![H2.to_vec(), b"http/1.1".to_vec()] } else { vec![b"http/1.1".to_vec()] };
     let mut misdirected = false;
     let accepted = authority::accept(TokioIo::new(upgraded), |hello| {
         // The leaf names what the client asked for, so a mismatch reaches
         // HTTP and is answered with 421 rather than failing the handshake.
         let name = hello.server_name().map(str::to_ascii_lowercase).unwrap_or_else(|| target.0.clone());
         misdirected = name != bare(&target.0);
-        shared.authority.server_config(&name, vec![b"http/1.1".to_vec()])
+        shared.authority.server_config(&name, alpn)
     })
     .await;
     let tls = match accepted {
@@ -88,7 +100,14 @@ pub async fn serve(shared: Arc<Shared>, admission: Admission, target: Target, up
     let destination = format!("{}:{}", target.0, target.1);
     let connection = Arc::new(Connection { shared, admission, target, destination, misdirected, pool });
     let service = service_fn(move |request| forward(connection.clone(), request));
-    if let Err(error) = server_http1::Builder::new().serve_connection(TokioIo::new(tls), service).with_upgrades().await {
+    let client_h2 = tls.get_ref().1.alpn_protocol() == Some(H2);
+    let io = TokioIo::new(tls);
+    let served = if client_h2 {
+        server_http2::Builder::new(TokioExecutor::new()).serve_connection(io, service).await
+    } else {
+        server_http1::Builder::new().serve_connection(io, service).with_upgrades().await
+    };
+    if let Err(error) = served {
         info!(%error, "terminated connection ended");
     }
 }
@@ -110,71 +129,209 @@ async fn forward(connection: Arc<Connection>, request: Request<Incoming>) -> Res
 }
 
 async fn send(connection: &Connection, mut request: Request<Incoming>) -> Result<Response<Body>, Refusal> {
-    if connection.misdirected || request_target(&request).as_ref() != Some(&connection.target) {
+    let authority = request_authority(&request).ok_or(Refusal::Misdirected)?;
+    if connection.misdirected || destination_of(&authority).as_ref() != Some(&connection.target) {
         return Err(Refusal::Misdirected);
     }
     let injections =
         connection.shared.registry.request(&connection.admission.client, &connection.target).map_err(|_| Refusal::Withdrawn)?;
+    let client_version = request.version();
+    let upgrade = upgrade_protocol(&request);
+    let trailers = wants_trailers(request.headers());
     strip_hop_by_hop(request.headers_mut());
+    if trailers {
+        request.headers_mut().insert(header::TE, HeaderValue::from_static("trailers"));
+    }
     for (name, value) in injections {
         // `insert` replaces every value the client sent under that name.
         request.headers_mut().insert(name, value);
     }
+    if let Some(protocol) = upgrade {
+        return send_upgrade(connection, request, &authority, protocol).await;
+    }
     let mut sender = connection.pool.take(connection).await?;
-    let response = sender.send_request(request).await.map_err(|_| Refusal::Upstream("connection_terminated"))?;
+    fit(&mut request, sender.version(), &authority)?;
+    let response = sender.send(request).await.map_err(|_| Refusal::Upstream("connection_terminated"))?;
     connection.pool.release(sender);
     let mut response = response.map(|body| body.boxed());
     strip_hop_by_hop(response.headers_mut());
+    *response.version_mut() = client_version;
     Ok(response)
 }
 
-async fn handshake(upstream: Upstream) -> Result<client_http1::SendRequest<Incoming>, Refusal> {
-    let (sender, driver) = client_http1::handshake(TokioIo::new(upstream)).await.map_err(|_| Refusal::Upstream("http_protocol_error"))?;
+/// An HTTP/1.1 upgrade, such as a WebSocket: sent over a connection of its
+/// own, and once both sides switch, spliced as bytes.
+async fn send_upgrade(
+    connection: &Connection,
+    mut request: Request<Incoming>,
+    authority: &str,
+    protocol: HeaderValue,
+) -> Result<Response<Body>, Refusal> {
+    let client_side = hyper::upgrade::on(&mut request);
+    request.headers_mut().insert(header::UPGRADE, protocol);
+    request.headers_mut().insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
+    let upstream = connect(&connection.shared, &connection.admission, &connection.target, true).await?;
+    let mut sender = handshake(upstream).await?;
+    fit(&mut request, Version::HTTP_11, authority)?;
+    let mut response = sender.send(request).await.map_err(|_| Refusal::Upstream("connection_terminated"))?;
+    if response.status() != StatusCode::SWITCHING_PROTOCOLS {
+        strip_hop_by_hop(response.headers_mut());
+        return Ok(response.map(|body| body.boxed()));
+    }
+    let upstream_side = hyper::upgrade::on(&mut response);
+    tokio::spawn(
+        async move {
+            match tokio::try_join!(client_side, upstream_side) {
+                Ok((client, upstream)) => {
+                    if let Err(error) = copy_bidirectional(&mut TokioIo::new(client), &mut TokioIo::new(upstream)).await {
+                        info!(%error, "upgraded connection ended");
+                    }
+                }
+                Err(error) => info!(%error, "upgrade not completed"),
+            }
+        }
+        .in_current_span(),
+    );
+    Ok(response.map(|body| body.boxed()))
+}
+
+/// The protocol an HTTP/1.1 request asks to switch to.
+fn upgrade_protocol(request: &Request<Incoming>) -> Option<HeaderValue> {
+    let asks = request
+        .headers()
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .any(|value| value.split(',').any(|token| token.trim().eq_ignore_ascii_case("upgrade")));
+    (request.version() == Version::HTTP_11 && asks).then(|| request.headers().get(header::UPGRADE).cloned()).flatten()
+}
+
+fn wants_trailers(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(header::TE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .any(|value| value.split(',').any(|token| token.trim().eq_ignore_ascii_case("trailers")))
+}
+
+/// Shapes a request for the version the upstream connection speaks: an
+/// absolute URI and no Host for HTTP/2, an origin-form URI and a Host for
+/// HTTP/1.1.
+fn fit(request: &mut Request<Incoming>, version: Version, authority: &str) -> Result<(), Refusal> {
+    let path = request.uri().path_and_query().map_or("/", |path| path.as_str()).to_owned();
+    let uri = if version == Version::HTTP_2 {
+        request.headers_mut().remove(header::HOST);
+        format!("https://{authority}{path}")
+    } else {
+        let host = HeaderValue::from_str(authority).map_err(|_| Refusal::Misdirected)?;
+        request.headers_mut().insert(header::HOST, host);
+        path
+    };
+    *request.uri_mut() = uri.parse::<Uri>().map_err(|_| Refusal::Misdirected)?;
+    *request.version_mut() = version;
+    Ok(())
+}
+
+/// The authority a request names: its URI's if absolute, else its Host.
+fn request_authority(request: &Request<Incoming>) -> Option<String> {
+    match request.uri().authority() {
+        Some(authority) => Some(authority.as_str().rsplit_once('@').map_or(authority.as_str(), |(_, host)| host).to_owned()),
+        None => Some(request.headers().get(header::HOST)?.to_str().ok()?.to_owned()),
+    }
+}
+
+/// An authority as a destination, with HTTPS's port when none is given.
+fn destination_of(authority: &str) -> Option<Target> {
+    destination(authority).or_else(|| destination(&format!("{authority}:443")))
+}
+
+enum Sender {
+    H1(client_http1::SendRequest<Incoming>),
+    H2(client_http2::SendRequest<Incoming>),
+}
+
+impl Sender {
+    fn version(&self) -> Version {
+        match self {
+            Self::H1(_) => Version::HTTP_11,
+            Self::H2(_) => Version::HTTP_2,
+        }
+    }
+
+    async fn send(&mut self, request: Request<Incoming>) -> hyper::Result<Response<Incoming>> {
+        match self {
+            Self::H1(sender) => sender.send_request(request).await,
+            Self::H2(sender) => sender.send_request(request).await,
+        }
+    }
+}
+
+async fn handshake(upstream: Upstream) -> Result<Sender, Refusal> {
+    let refused = |_| Refusal::Upstream("http_protocol_error");
+    if upstream.get_ref().1.alpn_protocol() == Some(H2) {
+        let (sender, driver) = client_http2::handshake(TokioExecutor::new(), TokioIo::new(upstream)).await.map_err(refused)?;
+        tokio::spawn(async move {
+            if let Err(error) = driver.await {
+                info!(%error, "upstream connection ended");
+            }
+        });
+        return Ok(Sender::H2(sender));
+    }
+    let (sender, driver) = client_http1::handshake(TokioIo::new(upstream)).await.map_err(refused)?;
     tokio::spawn(async move {
         if let Err(error) = driver.with_upgrades().await {
             info!(%error, "upstream connection ended");
         }
     });
-    Ok(sender)
+    Ok(Sender::H1(sender))
 }
 
-/// The destination a request names: its URI's authority if absolute, else
-/// its Host, with HTTPS's port when none is given.
-fn request_target(request: &Request<Incoming>) -> Option<Target> {
-    let authority = match request.uri().authority() {
-        Some(authority) => authority.as_str().to_owned(),
-        None => request.headers().get(header::HOST)?.to_str().ok()?.to_owned(),
-    };
-    let authority = authority.rsplit_once('@').map_or(authority.as_str(), |(_, host)| host);
-    destination(authority).or_else(|| destination(&format!("{authority}:443")))
-}
-
-/// Idle HTTP/1.1 connections to the destination.
+/// Connections to the destination: one shared HTTP/2 connection, or idle
+/// HTTP/1.1 ones.
 #[derive(Default)]
 struct Pool {
+    h2: Mutex<Option<client_http2::SendRequest<Incoming>>>,
     idle: Mutex<Vec<client_http1::SendRequest<Incoming>>>,
 }
 
 impl Pool {
-    async fn take(&self, connection: &Connection) -> Result<client_http1::SendRequest<Incoming>, Refusal> {
+    async fn take(&self, connection: &Connection) -> Result<Sender, Refusal> {
+        if let Some(sender) = self.h2.lock().expect("pool").clone().filter(|sender| !sender.is_closed()) {
+            return Ok(Sender::H2(sender));
+        }
         while let Some(sender) = self.idle.lock().expect("pool").pop() {
             if sender.is_ready() {
-                return Ok(sender);
+                return Ok(Sender::H1(sender));
             }
         }
-        handshake(connect(&connection.shared, &connection.admission, &connection.target).await?).await
+        let sender = handshake(connect(&connection.shared, &connection.admission, &connection.target, false).await?).await?;
+        if let Sender::H2(shared) = &sender {
+            *self.h2.lock().expect("pool") = Some(shared.clone());
+        }
+        Ok(sender)
     }
 
-    /// Returns the connection once its response has been read to the end.
-    fn release(self: &Arc<Self>, mut sender: client_http1::SendRequest<Incoming>) {
-        let pool: Weak<Self> = Arc::downgrade(self);
-        tokio::spawn(async move {
-            if sender.ready().await.is_ok()
-                && let Some(pool) = pool.upgrade()
-            {
-                pool.idle.lock().expect("pool").push(sender);
+    /// Keeps an HTTP/2 connection for every request, and returns an
+    /// HTTP/1.1 one once its response has been read to the end.
+    fn release(self: &Arc<Self>, sender: Sender) {
+        match sender {
+            Sender::H2(sender) => {
+                let mut h2 = self.h2.lock().expect("pool");
+                if h2.as_ref().is_none_or(|held| held.is_closed()) {
+                    *h2 = Some(sender);
+                }
             }
-        });
+            Sender::H1(mut sender) => {
+                let pool: Weak<Self> = Arc::downgrade(self);
+                tokio::spawn(async move {
+                    if sender.ready().await.is_ok()
+                        && let Some(pool) = pool.upgrade()
+                    {
+                        pool.idle.lock().expect("pool").push(sender);
+                    }
+                });
+            }
+        }
     }
 }
 

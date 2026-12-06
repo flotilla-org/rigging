@@ -140,7 +140,7 @@ async fn connect(shared: Arc<Shared>, request: Request<Incoming>) -> Response<Bo
                 }
                 Err(refusal) => refusal.respond(),
             },
-            Action::Terminate => match terminate::connect(&shared, &admission, &target).await {
+            Action::Terminate => match terminate::connect(&shared, &admission, &target, false).await {
                 Ok(upstream) => {
                     let shared = shared.clone();
                     tokio::spawn(

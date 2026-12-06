@@ -9,13 +9,18 @@ use std::{
     path::{Path, PathBuf},
     pin::Pin,
     sync::Arc,
+    task::{Context, Poll},
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use http::{Request, Response};
 use http_body_util::{BodyExt, Full, combinators::BoxBody};
-use hyper::{body::Incoming, client::conn::http1 as client_http1, service::service_fn};
+use hyper::{
+    body::{Frame, Incoming},
+    client::conn::{http1 as client_http1, http2 as client_http2},
+    service::service_fn,
+};
 use hyper_util::{
     rt::{TokioExecutor, TokioIo},
     server::conn::auto,
@@ -28,6 +33,7 @@ use tempfile::TempDir;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
+    sync::mpsc,
 };
 use tokio_rustls::{TlsConnector, client::TlsStream};
 
@@ -182,6 +188,33 @@ pub async fn tls_over(stream: TcpStream, ca: &Path, name: &str, alpn: &[&[u8]]) 
         .with_no_client_auth();
     config.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();
     TlsConnector::from(Arc::new(config)).connect(ServerName::try_from(name.to_owned()).expect("name"), stream).await
+}
+
+/// An HTTP/2 client over `io`.
+pub async fn http2<IO>(io: IO) -> client_http2::SendRequest<Body>
+where
+    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let (sender, connection) = client_http2::handshake(TokioExecutor::new(), TokioIo::new(io)).await.expect("HTTP/2 handshake");
+    tokio::spawn(connection);
+    sender
+}
+
+/// A request body fed chunk by chunk through the sender.
+pub fn channel_body() -> (mpsc::Sender<Bytes>, Body) {
+    let (sender, receiver) = mpsc::channel(4);
+    (sender, Channel(receiver).boxed())
+}
+
+struct Channel(mpsc::Receiver<Bytes>);
+
+impl hyper::body::Body for Channel {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
+        self.0.poll_recv(context).map(|chunk| chunk.map(|chunk| Ok(Frame::data(chunk))))
+    }
 }
 
 /// An HTTP/1.1 client over `io`.
