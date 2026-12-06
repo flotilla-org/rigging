@@ -39,7 +39,7 @@ fn numbers_compare_by_value_against_a_number_literal_and_as_text_otherwise() {
 #[test]
 fn booleans_compare_by_equality_only() {
     assert!(holds(".n == true", &cell(json!(true))));
-    assert!(!holds(".n < true", &cell(json!(true))));
+    assert!(!holds(".n > false", &cell(json!(true))), "booleans have no order, though `true` sorts after `false` as text");
 }
 
 #[test]
