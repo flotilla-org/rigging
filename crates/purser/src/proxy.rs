@@ -10,11 +10,11 @@ use http_body_util::{BodyExt, Full, combinators::BoxBody};
 use hyper::{body::Incoming, server::conn::http1, service::service_fn};
 use hyper_util::rt::TokioIo;
 use purser_types::{Action, destination};
-use tokio::{net::TcpListener, sync::watch};
+use tokio::{io::copy_bidirectional, net::TcpListener, sync::watch};
 use tracing::{Instrument, field::Empty, info, info_span, warn};
 
 use crate::{
-    Shared,
+    Shared, connector,
     registry::{Admission, Admit, Target},
     terminate,
 };
@@ -54,6 +54,12 @@ pub enum Refusal {
     Unauthenticated,
     NotNamed,
     Denied,
+    /// Every address the destination resolved to is one the client may not reach.
+    Prohibited,
+    /// Inside a terminated connection: Host or SNI names another destination.
+    Misdirected,
+    /// Inside a terminated connection: the client or its destination was withdrawn.
+    Withdrawn,
     /// The upstream connection failed; the error type is RFC 9209's.
     Upstream(&'static str),
 }
@@ -61,7 +67,8 @@ pub enum Refusal {
 impl Refusal {
     pub fn status(self) -> StatusCode {
         match self {
-            Self::NotConnect | Self::NotNamed | Self::Denied => StatusCode::FORBIDDEN,
+            Self::NotConnect | Self::NotNamed | Self::Denied | Self::Prohibited | Self::Withdrawn => StatusCode::FORBIDDEN,
+            Self::Misdirected => StatusCode::MISDIRECTED_REQUEST,
             Self::BadAuthority => StatusCode::BAD_REQUEST,
             Self::Unauthenticated => StatusCode::PROXY_AUTHENTICATION_REQUIRED,
             Self::Upstream(_) => StatusCode::BAD_GATEWAY,
@@ -75,6 +82,9 @@ impl Refusal {
             Self::Unauthenticated => ("http_request_denied", "missing or unknown client credential"),
             Self::NotNamed => ("http_request_denied", "destination not named for this client"),
             Self::Denied => ("http_request_denied", "destination denied"),
+            Self::Prohibited => ("destination_ip_prohibited", "destination resolves to an address not allowed"),
+            Self::Misdirected => ("http_request_denied", "Host, SNI and CONNECT authority disagree"),
+            Self::Withdrawn => ("http_request_denied", "client or destination withdrawn"),
             Self::Upstream(error) => (error, "upstream connection failed"),
         };
         format!("purser; error={error}; details=\"{details}\"")
@@ -110,7 +120,27 @@ async fn connect(shared: Arc<Shared>, request: Request<Incoming>) -> Response<Bo
         }
         span.record("action", admission.action.as_str());
         match admission.action {
-            Action::Terminate => match terminate::connect(&shared, &target).await {
+            Action::Tunnel => match connector::connect(&target, shared.rules(&admission)).await {
+                Ok(mut upstream) => {
+                    tokio::spawn(
+                        async move {
+                            // Nothing is read before splicing, so a server that speaks first is heard.
+                            match hyper::upgrade::on(request).await {
+                                Ok(upgraded) => {
+                                    if let Err(error) = copy_bidirectional(&mut TokioIo::new(upgraded), &mut upstream).await {
+                                        info!(%error, "tunnel ended");
+                                    }
+                                }
+                                Err(error) => warn!(%error, "CONNECT upgrade failed"),
+                            }
+                        }
+                        .in_current_span(),
+                    );
+                    Response::new(Body::default())
+                }
+                Err(refusal) => refusal.respond(),
+            },
+            Action::Terminate => match terminate::connect(&shared, &admission, &target).await {
                 Ok(upstream) => {
                     let shared = shared.clone();
                     tokio::spawn(
@@ -126,7 +156,7 @@ async fn connect(shared: Arc<Shared>, request: Request<Incoming>) -> Response<Bo
                 }
                 Err(refusal) => refusal.respond(),
             },
-            Action::Tunnel | Action::Deny => Refusal::Denied.respond(),
+            Action::Deny => Refusal::Denied.respond(),
         }
     }
     .instrument(span.clone())

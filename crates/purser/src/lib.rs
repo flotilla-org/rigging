@@ -5,6 +5,7 @@
 
 pub mod authority;
 pub mod config;
+mod connector;
 mod control;
 pub mod drive;
 mod proxy;
@@ -31,6 +32,13 @@ pub(crate) struct Shared {
     pub registry: Registry,
     pub authority: Authority,
     pub upstream_tls: Arc<ClientConfig>,
+    pub allow_loopback: bool,
+}
+
+impl Shared {
+    pub fn rules(&self, admission: &registry::Admission) -> connector::Rules {
+        connector::Rules { private: admission.private, loopback: self.allow_loopback }
+    }
 }
 
 /// A running proxy. Dropping it leaves its tasks running until the runtime
@@ -48,7 +56,13 @@ impl Running {
         let authority = Authority::load(&config.ca_certificate, &config.ca_key, provider.clone())?;
         let upstream_tls = upstream_tls(config, provider)?;
         let boot_id = Uuid::new_v4().to_string();
-        let shared = Arc::new(Shared { boot_id: boot_id.clone(), registry: Registry::new(config.lease()), authority, upstream_tls });
+        let shared = Arc::new(Shared {
+            boot_id: boot_id.clone(),
+            registry: Registry::new(config.lease()),
+            authority,
+            upstream_tls,
+            allow_loopback: config.allow_loopback,
+        });
         let listener = TcpListener::bind(config.listen).await?;
         let address = listener.local_addr()?;
         let control = UnixServer::bind(&config.control_socket, 0o600).await?;

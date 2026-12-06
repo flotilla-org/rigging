@@ -19,6 +19,7 @@ ca_key = "/home/me/.config/purser/ca.key"
 # upstream_roots = "extra-roots.pem"   # trusted beside the Mozilla roots
 # lease_seconds = 3600                 # a client's lease when its put names none
 # grace_seconds = 30
+# allow_loopback = false               # tests and single-host labs only
 ```
 
 ## Clients and destinations
@@ -27,19 +28,36 @@ A harness sends `CONNECT host:port` with `Proxy-Authorization: Basic
 base64(<client id>:<client secret>)`, which is what an `HTTPS_PROXY` URL with
 userinfo produces. The proxy keeps only the SHA-256 of the secret.
 
-A destination the client names with `terminate` is connected (TCP and TLS,
-the destination's certificate checked) before the `CONNECT` is answered, so
-a failure is a 502 rather than a dropped connection. The client's TLS is then
-ended under a leaf minted by the proxy's CA for the name the client asks for.
-Every other destination is refused.
+Each destination a client names has an action:
+
+- `tunnel`: connected, then spliced as bytes. Nothing the client sends is
+  read first, so protocols where the server speaks first (SSH) work.
+- `terminate`: connected and TLS completed with it (its certificate checked),
+  then the client's TLS is ended under a leaf the proxy's CA mints for the
+  name the client asks for. Every request is checked again: its Host (or
+  `:authority`) and the client's SNI must name the CONNECT's destination
+  (else 421), and the client must still name the destination as `terminate`
+  (else 403).
+- `deny`, and every destination the client does not name: refused.
+
+Either way the upstream is connected before the `CONNECT` is answered, so a
+failure is a status, not a dropped connection. Every upstream connection goes
+through one connector: resolve the name, check each address, connect to
+exactly an address that passed. Private addresses (RFC 1918, CGNAT,
+link-local, IPv6 ULA and link-local) are allowed only for destinations in the
+client's `private` list. The metadata address (`169.254.169.254`,
+`fd00:ec2::254`), unspecified and multicast addresses, and this host's
+loopback are never reached; `allow_loopback` lets loopback count as private,
+for tests and single-host labs.
 
 Refusals carry `Proxy-Status` (RFC 9209):
 
 | Status | When |
 | --- | --- |
 | 407 | Missing or unknown client credential |
-| 403 | Destination not named, or denied |
-| 502 | Connecting to the destination failed |
+| 403 | Destination not named, denied, or resolving only to addresses the client may not reach |
+| 421 | Host, SNI and CONNECT authority disagree on a terminated connection |
+| 502 | Resolving, connecting or completing TLS with the destination failed |
 
 ## Control API
 

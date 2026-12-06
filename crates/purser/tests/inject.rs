@@ -135,6 +135,7 @@ async fn the_driver_points_a_harness_at_the_proxy_and_takes_its_objects_down() {
         proxy = "{proxy}"
         ca_certificate = "{ca}"
         client = "harness"
+        private = ["{authority}"]
         [[destination]]
         host = "localhost"
         port = {port}

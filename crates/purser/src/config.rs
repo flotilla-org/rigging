@@ -25,6 +25,11 @@ pub struct Config {
     /// or the proxy's own shutdown.
     #[serde(default = "default_grace_seconds")]
     pub grace_seconds: u64,
+    /// Lets a destination a client lists as private resolve to this host's
+    /// own loopback, for tests and single-host labs. Off, loopback is never
+    /// reached.
+    #[serde(default)]
+    pub allow_loopback: bool,
 }
 
 fn default_lease_seconds() -> u64 {

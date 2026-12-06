@@ -39,6 +39,7 @@ struct ClientEntry {
     spec: Client,
     hash: [u8; 32],
     destinations: HashMap<Target, Action>,
+    private: HashSet<Target>,
 }
 
 struct CredentialEntry {
@@ -60,6 +61,8 @@ pub struct Admission {
     pub client: String,
     pub group: Option<String>,
     pub action: Action,
+    /// The client lets the destination resolve to a private address.
+    pub private: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -90,12 +93,15 @@ impl Registry {
                 return Err(PutError::Invalid("a destination is named twice with different actions"));
             }
         }
-        if spec.private.iter().any(|text| destination(text).is_none()) {
-            return Err(PutError::Invalid("a private destination is not host:port"));
-        }
+        let private = spec
+            .private
+            .iter()
+            .map(|text| destination(text))
+            .collect::<Option<_>>()
+            .ok_or(PutError::Invalid("a private destination is not host:port"))?;
         let lease = spec.lease_seconds.map(Duration::from_secs).unwrap_or(self.lease);
         let expires_at = OffsetDateTime::now_utc() + lease;
-        self.state().clients.insert(id.to_owned(), ClientEntry { spec, hash, destinations });
+        self.state().clients.insert(id.to_owned(), ClientEntry { spec, hash, destinations, private });
         Ok(expires_at)
     }
 
@@ -155,14 +161,19 @@ impl Registry {
             return Err(Admit::Unauthenticated);
         }
         let action = *entry.destinations.get(target).ok_or(Admit::NotNamed)?;
-        Ok(Admission { client: id, group: entry.spec.group.clone(), action })
+        Ok(Admission { client: id, group: entry.spec.group.clone(), action, private: entry.private.contains(target) })
     }
 
-    /// The headers a request from `client` to `target` gets, in credential id
-    /// order: each from a credential bound to the client that names the target
-    /// and has not expired.
-    pub fn injections(&self, client: &str, target: &Target) -> Vec<(HeaderName, HeaderValue)> {
+    /// Checks again, for one request inside a terminated connection, that the
+    /// client still terminates `target`, and returns the headers the request
+    /// gets, in credential id order: each from a credential bound to the
+    /// client that names the target and has not expired.
+    pub fn request(&self, client: &str, target: &Target) -> Result<Vec<(HeaderName, HeaderValue)>, Admit> {
         let state = self.state();
+        let entry = state.clients.get(client).ok_or(Admit::Unauthenticated)?;
+        if entry.destinations.get(target) != Some(&Action::Terminate) {
+            return Err(Admit::NotNamed);
+        }
         let now = OffsetDateTime::now_utc();
         let bound: BTreeMap<&str, &CredentialEntry> = state
             .bindings
@@ -173,7 +184,7 @@ impl Registry {
             .filter(|(_, credential)| credential.spec.expires_at.is_none_or(|expires| expires > now))
             .map(|(id, credential)| (id.as_str(), credential))
             .collect();
-        bound.into_values().map(|credential| (credential.name.clone(), credential.value.clone())).collect()
+        Ok(bound.into_values().map(|credential| (credential.name.clone(), credential.value.clone())).collect())
     }
 }
 

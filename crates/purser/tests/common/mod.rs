@@ -46,6 +46,8 @@ pub struct Lab {
     pub config: Config,
     pub proxy: Running,
     pub control: Control,
+    /// The CA under which upstream servers' certificates are issued.
+    pub upstream_certificate: PathBuf,
     upstream_ca: Arc<Authority>,
 }
 
@@ -68,14 +70,15 @@ impl Lab {
             control_socket: private.join("control.sock"),
             ca_certificate,
             ca_key,
-            upstream_roots: Some(upstream_certificate),
+            upstream_roots: Some(upstream_certificate.clone()),
             lease_seconds: 3600,
             grace_seconds: 30,
+            allow_loopback: true,
         };
         adjust(&mut config);
         let proxy = Running::start(&config).await.expect("proxy starts");
         let control = Control::new(&config.control_socket).expect("control client");
-        Self { dir, config, proxy, control, upstream_ca }
+        Self { dir, config, proxy, control, upstream_certificate, upstream_ca }
     }
 
     pub fn proxy_ca(&self) -> &Path {
@@ -106,16 +109,11 @@ impl Lab {
         Upstream { address, task }
     }
 
-    /// Puts a client named `id` whose secret is [`SECRET`].
+    /// Puts a client named `id` whose secret is [`SECRET`], and which may
+    /// reach each of its destinations on loopback.
     pub async fn client(&self, id: &str, destinations: Vec<Destination>) {
-        let client = Client {
-            group: Some("tests".into()),
-            credential_sha256: hex(&Sha256::digest(SECRET)),
-            destinations,
-            private: vec![],
-            lease_seconds: None,
-        };
-        self.control.put_client(id, &client).await.expect("client put");
+        let private = destinations.iter().map(|named| format!("{}:{}", named.host, named.port)).collect();
+        self.control.put_client(id, &client(destinations, private)).await.expect("client put");
     }
 
     pub async fn credential(&self, id: &str, destination: &str, form: Form, material: &str) {
@@ -194,6 +192,27 @@ where
     let (sender, connection) = client_http1::handshake(TokioIo::new(io)).await.expect("HTTP/1.1 handshake");
     tokio::spawn(connection.with_upgrades());
     sender
+}
+
+/// A client whose secret is [`SECRET`].
+pub fn client(destinations: Vec<Destination>, private: Vec<String>) -> Client {
+    Client { group: Some("tests".into()), credential_sha256: hex(&Sha256::digest(SECRET)), destinations, private, lease_seconds: None }
+}
+
+/// A plain TCP server that runs `serve` on each connection.
+pub async fn tcp_server<F, Fut>(serve: F) -> (SocketAddr, tokio::task::JoinHandle<()>)
+where
+    F: Fn(TcpStream) -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
+    let address = listener.local_addr().expect("address");
+    let task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(serve(stream));
+        }
+    });
+    (address, task)
 }
 
 pub fn terminate(authority: &str) -> Destination {
