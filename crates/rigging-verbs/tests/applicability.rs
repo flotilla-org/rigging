@@ -69,3 +69,25 @@ fn the_first_condition_that_fails_is_named() {
     let row = fields(json!({"status.phase": "Running", "n": 3}));
     assert_eq!(applies(&verb, &row), Applicability::Applies);
 }
+
+#[test]
+fn every_operator_compares_numbers_and_text() {
+    let ops = [
+        ("==", [false, true, false]),
+        ("!=", [true, false, true]),
+        ("<", [true, false, false]),
+        ("<=", [true, true, false]),
+        (">", [false, false, true]),
+        (">=", [false, true, true]),
+    ];
+    // Each list is below, equal to and above its literal; `10` is above `2` by
+    // value and below it as text.
+    let cells = [([json!(1), json!(2), json!(10)], "2"), ([json!("a"), json!("b"), json!("c")], "b")];
+    for (op, expected) in ops {
+        for (values, literal) in &cells {
+            for (value, expected) in values.iter().zip(expected) {
+                assert_eq!(holds(&format!(".n {op} {literal}"), &cell(value.clone())), expected, "{value} {op} {literal}");
+            }
+        }
+    }
+}
