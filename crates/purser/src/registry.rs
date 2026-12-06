@@ -36,6 +36,7 @@ struct State {
     clients: HashMap<String, ClientEntry>,
     credentials: HashMap<String, CredentialEntry>,
     bindings: HashMap<String, Binding>,
+    epochs: u64,
 }
 
 struct ClientEntry {
@@ -47,6 +48,9 @@ struct ClientEntry {
     expires: Instant,
     /// Open connections close at this: the lease's end plus the grace.
     close: watch::Sender<Instant>,
+    /// Which put made this client, so connections admitted before a delete
+    /// never act as a client later put under the same id.
+    epoch: u64,
 }
 
 struct CredentialEntry {
@@ -73,6 +77,7 @@ pub struct Admission {
     pub private: bool,
     /// When the client's open connections must close.
     pub close: watch::Receiver<Instant>,
+    pub epoch: u64,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -112,19 +117,28 @@ impl Registry {
         let lease = spec.lease_seconds.map(Duration::from_secs).unwrap_or(self.lease);
         let expires = Instant::now() + lease;
         let mut state = self.state();
+        // Clients whose connections have all closed are forgotten.
+        let now = Instant::now();
+        state.clients.retain(|_, held| now < *held.close.borrow());
         // A renewal moves the deadline of the connections already open.
-        let close = match state.clients.remove(id) {
+        let (close, epoch) = match state.clients.remove(id) {
             Some(held) => {
                 held.close.send_replace(expires + self.grace);
-                held.close
+                (held.close, held.epoch)
             }
-            None => watch::Sender::new(expires + self.grace),
+            None => {
+                state.epochs += 1;
+                (watch::Sender::new(expires + self.grace), state.epochs)
+            }
         };
-        state.clients.insert(id.to_owned(), ClientEntry { spec, hash, destinations, private, expires, close });
+        state.clients.insert(id.to_owned(), ClientEntry { spec, hash, destinations, private, expires, close, epoch });
         Ok(OffsetDateTime::now_utc() + lease)
     }
 
-    /// Removes the client; its open connections close after the grace.
+    /// Removes the client at once: requests on its open connections are
+    /// refused from now on, and the connections close after the grace, so
+    /// streams already answered can finish. A lapsed lease, by contrast, lets
+    /// requests continue until the close, since a driver may only be late.
     pub fn delete_client(&self, id: &str) -> bool {
         let Some(held) = self.state().clients.remove(id) else { return false };
         held.close.send_replace(Instant::now() + self.grace);
@@ -199,6 +213,7 @@ impl Registry {
             action,
             private: entry.private.contains(target),
             close: entry.close.subscribe(),
+            epoch: entry.epoch,
             client: id,
         })
     }
@@ -208,9 +223,9 @@ impl Registry {
     /// on a connection already open; its closing does), and returns the headers the request
     /// gets, in credential id order: each from a credential bound to the
     /// client that names the target and has not expired.
-    pub fn request(&self, client: &str, target: &Target) -> Result<Vec<(HeaderName, HeaderValue)>, Admit> {
+    pub fn request(&self, client: &str, epoch: u64, target: &Target) -> Result<Vec<(HeaderName, HeaderValue)>, Admit> {
         let state = self.state();
-        let entry = state.clients.get(client).ok_or(Admit::Unauthenticated)?;
+        let entry = state.clients.get(client).filter(|entry| entry.epoch == epoch).ok_or(Admit::Unauthenticated)?;
         if entry.destinations.get(target) != Some(&Action::Terminate) {
             return Err(Admit::NotNamed { client: client.to_owned(), group: entry.spec.group.clone() });
         }

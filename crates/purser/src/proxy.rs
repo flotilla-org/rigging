@@ -91,6 +91,9 @@ impl Refusal {
             Self::Prohibited => ("destination_ip_prohibited", "destination resolves to an address not allowed"),
             Self::Misdirected => ("http_request_denied", "Host, SNI and CONNECT authority disagree"),
             Self::Withdrawn => ("http_request_denied", "client or destination withdrawn"),
+            Self::Upstream(error @ "tls_certificate_error") => {
+                (error, "upstream certificate rejected; a root in upstream_roots must be a CA, not the leaf itself")
+            }
             Self::Upstream(error) => (error, "upstream connection failed"),
         };
         format!("purser; error={error}; details=\"{details}\"")

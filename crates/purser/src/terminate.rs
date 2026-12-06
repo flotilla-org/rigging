@@ -154,8 +154,11 @@ async fn send(connection: &Connection, mut request: Request<Incoming>) -> Result
     if connection.misdirected || destination_of(&authority).as_ref() != Some(&connection.target) {
         return Err(Refusal::Misdirected);
     }
-    let injections =
-        connection.shared.registry.request(&connection.admission.client, &connection.target).map_err(|_| Refusal::Withdrawn)?;
+    let injections = connection
+        .shared
+        .registry
+        .request(&connection.admission.client, connection.admission.epoch, &connection.target)
+        .map_err(|_| Refusal::Withdrawn)?;
     let client_version = request.version();
     let upgrade = upgrade_protocol(&request);
     let trailers = wants_trailers(request.headers());

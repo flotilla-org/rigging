@@ -16,7 +16,8 @@ listen = "0.0.0.0:3128"
 control_socket = "/run/user/1000/purser/control.sock"   # directory 0700, owned by this user
 ca_certificate = "/home/me/.config/purser/ca.pem"
 ca_key = "/home/me/.config/purser/ca.key"
-# upstream_roots = "extra-roots.pem"   # trusted beside the Mozilla roots
+# upstream_roots = "extra-roots.pem"   # CA certificates trusted beside the Mozilla roots; a self-signed
+                                       # leaf is not accepted as its own root, so give its CA
 # lease_seconds = 3600                 # a client's lease when its put names none
 # grace_seconds = 30
 # allow_loopback = false               # tests and single-host labs only
@@ -86,7 +87,10 @@ DELETE /v1/{clients,credentials,bindings}/{id}
 put renews its lease; once the lease lapses its new connections are refused
 (407), and its open ones (tunnels, terminated connections, upgrades) close
 after `grace_seconds`, as they do when the client is deleted or the proxy
-stops. A credential put must be identical to the one held (a no-op) or of a
+stops. During that grace a lapsed client's requests still pass (its driver
+may only be late), while a deleted client's are refused (403) at once, and
+a client put again under the same id is a new client to them. A client is
+forgotten once its connections' grace has passed. A credential put must be identical to the one held (a no-op) or of a
 newer generation, else 409; the next request uses the newest. An open
 stream keeps the header it was sent with.
 

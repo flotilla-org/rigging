@@ -233,3 +233,24 @@ async fn the_driver_renews_its_clients_lease() {
 
     assert_eq!(head.status, 200);
 }
+
+#[tokio::test]
+async fn a_deleted_clients_open_connection_is_refused_even_after_its_id_is_put_again() {
+    let lab = Lab::start().await;
+    let upstream = lab.upstream(&[b"http/1.1"], echo_headers()).await;
+    lab.client("harness", vec![terminate(&upstream.authority())]).await;
+    let tls = lab.tls(&upstream.authority(), "harness", "localhost", &[b"http/1.1"]).await;
+    let mut old = http1(tls).await;
+    let request = || Request::get("/").header("host", upstream.authority()).body(full("")).expect("request");
+
+    lab.control.delete_client("harness").await.expect("deleted");
+    let after_delete = old.send_request(request()).await.expect("response").status();
+    lab.client("harness", vec![terminate(&upstream.authority())]).await;
+    let after_put = old.send_request(request()).await.expect("response").status();
+    let tls = lab.tls(&upstream.authority(), "harness", "localhost", &[b"http/1.1"]).await;
+    let fresh = http1(tls).await.send_request(request()).await.expect("response").status();
+
+    assert_eq!(after_delete, StatusCode::FORBIDDEN);
+    assert_eq!(after_put, StatusCode::FORBIDDEN);
+    assert_eq!(fresh, StatusCode::OK);
+}

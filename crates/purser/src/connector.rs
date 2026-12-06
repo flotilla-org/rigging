@@ -69,6 +69,9 @@ fn classify(address: IpAddr) -> Class {
                 || (segments[0] & 0xffc0) == 0xfe80
                 // Local-use NAT64 (RFC 8215) translates to whatever the site routes.
                 || (segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2] == 0x0001)
+                // Deprecated site-local, and Teredo, which tunnels to an IPv4 host.
+                || (segments[0] & 0xffc0) == 0xfec0
+                || (segments[0] == 0x2001 && segments[1] == 0)
         }
     };
     if private { Class::Private } else { Class::Public }
@@ -172,6 +175,18 @@ mod tests {
             ("64:ff9b:1::1", Class::Private),
             ("2002:a9fe:a9fe::1", Class::Never),
             ("2002:808:808::1", Class::Public),
+            ("fec0::1", Class::Private),
+            ("2001:0:4136:e378::1", Class::Private),
+            ("2001:db9::1", Class::Public),
+            ("100.63.255.255", Class::Public),
+            ("100.64.0.0", Class::Private),
+            ("100.127.255.255", Class::Private),
+            ("100.128.0.0", Class::Public),
+            ("198.17.255.255", Class::Public),
+            ("198.19.255.255", Class::Private),
+            ("198.20.0.0", Class::Public),
+            ("::ffff:10.0.0.1", Class::Private),
+            ("64:ff9b::a9fe:a9fe", Class::Never),
         ] {
             assert_eq!(classify(address.parse().expect("address")), class, "{address}");
         }
