@@ -1,0 +1,99 @@
+# purser
+
+An HTTP `CONNECT` proxy that sits between a harness and the services it
+calls, and writes credentials onto the harness's requests so the harness
+never holds them. Unix only.
+
+## Running
+
+```sh
+purser ca --dir ~/.config/purser          # ca.pem (give to harnesses) and ca.key (0600)
+purser serve --config purser.toml
+```
+
+```toml
+listen = "0.0.0.0:3128"
+control_socket = "/run/user/1000/purser/control.sock"   # directory 0700, owned by this user
+ca_certificate = "/home/me/.config/purser/ca.pem"
+ca_key = "/home/me/.config/purser/ca.key"
+# upstream_roots = "extra-roots.pem"   # trusted beside the Mozilla roots
+# lease_seconds = 3600                 # a client's lease when its put names none
+# grace_seconds = 30
+```
+
+## Clients and destinations
+
+A harness sends `CONNECT host:port` with `Proxy-Authorization: Basic
+base64(<client id>:<client secret>)`, which is what an `HTTPS_PROXY` URL with
+userinfo produces. The proxy keeps only the SHA-256 of the secret.
+
+A destination the client names with `terminate` is connected (TCP and TLS,
+the destination's certificate checked) before the `CONNECT` is answered, so
+a failure is a 502 rather than a dropped connection. The client's TLS is then
+ended under a leaf minted by the proxy's CA for the name the client asks for.
+Every other destination is refused.
+
+Refusals carry `Proxy-Status` (RFC 9209):
+
+| Status | When |
+| --- | --- |
+| 407 | Missing or unknown client credential |
+| 403 | Destination not named, or denied |
+| 502 | Connecting to the destination failed |
+
+## Control API
+
+JSON over the Unix socket (mode 0600). Objects are put whole; ids are opaque
+path segments. `purser-types` has the bodies and a client.
+
+```
+GET    /v1/status               -> { "boot_id", "version" }
+PUT    /v1/clients/{id}         { "group"?, "credential_sha256", "destinations": [{ "host", "port", "action" }],
+                                  "private"?: ["host:port"], "lease_seconds"? }   -> { "lease_expires_at" }
+PUT    /v1/credentials/{id}     { "destinations": ["host:port"], "header": { "name", "form": "bearer" | "basic" (+ "username") | "raw" },
+                                  "material", "generation", "expires_at"? }
+PUT    /v1/bindings/{id}        { "client", "credential" }
+DELETE /v1/{clients,credentials,bindings}/{id}
+```
+
+On a terminated destination a request gets a credential's header when its
+client is bound to the credential, the credential names the destination and
+has not expired. Any header of that name the client sent is replaced.
+Material never appears in a response, log line or span, and a body that
+fails to decode as a credential is refused without quoting it.
+
+## Driver
+
+`purser drive --config drive.toml [--env-file harness.env] [-- command…]`
+puts one client (with a fresh random secret), one credential and their
+binding, then runs the command with `HTTPS_PROXY`, `https_proxy` and the CA
+variables set; without a command it waits for a signal. `--env-file` writes
+the same variables (mode 0600) for a harness started elsewhere. The objects
+are deleted when it ends.
+
+```toml
+control_socket = "/run/user/1000/purser/control.sock"
+proxy = "purser.internal:3128"        # as the harness reaches it
+ca_certificate = "/etc/purser/ca.pem" # as the harness sees it
+client = "claude"
+group = "lab"
+
+[[destination]]
+host = "api.anthropic.com"
+port = 443
+action = "terminate"
+
+[credential]
+id = "claude-oauth"
+destinations = ["api.anthropic.com:443"]
+header = { name = "authorization", form = "bearer" }
+material_file = "/run/user/1000/purser/claude-token"
+
+[harness.env]
+CLAUDE_CODE_OAUTH_TOKEN = "placeholder"
+# [harness] ca_env defaults to ["NODE_EXTRA_CA_CERTS"]
+```
+
+Parts of the leaf certificate settings and the TLS accept step come from
+[hudsucker](https://github.com/omjadas/hudsucker) 0.25.0 (MIT); its notice is
+in `src/authority.rs`.

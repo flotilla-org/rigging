@@ -1,0 +1,151 @@
+//! The listener: one HTTP/1.1 `CONNECT` per connection, answered only once
+//! the upstream side is ready, so a failure is a status rather than a
+//! dropped connection.
+
+use std::{convert::Infallible, io, sync::Arc};
+
+use bytes::Bytes;
+use http::{HeaderValue, Method, Request, Response, StatusCode, header};
+use http_body_util::{BodyExt, Full, combinators::BoxBody};
+use hyper::{body::Incoming, server::conn::http1, service::service_fn};
+use hyper_util::rt::TokioIo;
+use purser_types::{Action, destination};
+use tokio::{net::TcpListener, sync::watch};
+use tracing::{Instrument, field::Empty, info, info_span, warn};
+
+use crate::{
+    Shared,
+    registry::{Admission, Admit, Target},
+    terminate,
+};
+
+pub type Body = BoxBody<Bytes, hyper::Error>;
+
+pub async fn serve(listener: TcpListener, shared: Arc<Shared>, mut stopped: watch::Receiver<bool>) -> io::Result<()> {
+    loop {
+        let (stream, peer) = tokio::select! {
+            accepted = listener.accept() => accepted?,
+            _ = stopped.wait_for(|stop| *stop) => return Ok(()),
+        };
+        let shared = shared.clone();
+        let stopped = stopped.clone();
+        tokio::spawn(async move {
+            let service = service_fn(move |request| {
+                let shared = shared.clone();
+                async move { Ok::<_, Infallible>(connect(shared, request).await) }
+            });
+            let connection = http1::Builder::new().serve_connection(TokioIo::new(stream), service).with_upgrades();
+            let mut stopped = stopped;
+            tokio::select! {
+                result = connection => if let Err(error) = result {
+                    info!(%peer, %error, "client connection ended");
+                },
+                _ = stopped.wait_for(|stop| *stop) => {},
+            }
+        });
+    }
+}
+
+/// Why the proxy refused, as a status and an RFC 9209 `Proxy-Status`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    NotConnect,
+    BadAuthority,
+    Unauthenticated,
+    NotNamed,
+    Denied,
+    /// The upstream connection failed; the error type is RFC 9209's.
+    Upstream(&'static str),
+}
+
+impl Refusal {
+    pub fn status(self) -> StatusCode {
+        match self {
+            Self::NotConnect | Self::NotNamed | Self::Denied => StatusCode::FORBIDDEN,
+            Self::BadAuthority => StatusCode::BAD_REQUEST,
+            Self::Unauthenticated => StatusCode::PROXY_AUTHENTICATION_REQUIRED,
+            Self::Upstream(_) => StatusCode::BAD_GATEWAY,
+        }
+    }
+
+    fn proxy_status(self) -> String {
+        let (error, details) = match self {
+            Self::NotConnect => ("http_request_denied", "only CONNECT is proxied"),
+            Self::BadAuthority => ("http_request_error", "CONNECT needs host:port"),
+            Self::Unauthenticated => ("http_request_denied", "missing or unknown client credential"),
+            Self::NotNamed => ("http_request_denied", "destination not named for this client"),
+            Self::Denied => ("http_request_denied", "destination denied"),
+            Self::Upstream(error) => (error, "upstream connection failed"),
+        };
+        format!("purser; error={error}; details=\"{details}\"")
+    }
+
+    pub fn respond(self) -> Response<Body> {
+        let mut response = Response::new(full(self.status().canonical_reason().unwrap_or("refused")));
+        *response.status_mut() = self.status();
+        let headers = response.headers_mut();
+        headers.insert("proxy-status", HeaderValue::from_str(&self.proxy_status()).expect("ASCII"));
+        if self == Self::Unauthenticated {
+            headers.insert(header::PROXY_AUTHENTICATE, HeaderValue::from_static("Basic realm=\"purser\""));
+        }
+        response
+    }
+}
+
+pub fn full(text: &'static str) -> Body {
+    Full::new(Bytes::from_static(text.as_bytes())).map_err(|never| match never {}).boxed()
+}
+
+async fn connect(shared: Arc<Shared>, request: Request<Incoming>) -> Response<Body> {
+    let span = info_span!("connect", client = Empty, group = Empty, destination = Empty, action = Empty, status = Empty);
+    let response = async {
+        let (admission, target) = match admit(&shared, &request) {
+            Ok(admitted) => admitted,
+            Err(refusal) => return refusal.respond(),
+        };
+        let span = tracing::Span::current();
+        span.record("client", admission.client.as_str());
+        if let Some(group) = &admission.group {
+            span.record("group", group.as_str());
+        }
+        span.record("action", admission.action.as_str());
+        match admission.action {
+            Action::Terminate => match terminate::connect(&shared, &target).await {
+                Ok(upstream) => {
+                    let shared = shared.clone();
+                    tokio::spawn(
+                        async move {
+                            match hyper::upgrade::on(request).await {
+                                Ok(upgraded) => terminate::serve(shared, admission, target, upgraded, upstream).await,
+                                Err(error) => warn!(%error, "CONNECT upgrade failed"),
+                            }
+                        }
+                        .in_current_span(),
+                    );
+                    Response::new(Body::default())
+                }
+                Err(refusal) => refusal.respond(),
+            },
+            Action::Tunnel | Action::Deny => Refusal::Denied.respond(),
+        }
+    }
+    .instrument(span.clone())
+    .await;
+    span.record("status", response.status().as_u16());
+    span.in_scope(|| info!("CONNECT answered"));
+    response
+}
+
+fn admit(shared: &Shared, request: &Request<Incoming>) -> Result<(Admission, Target), Refusal> {
+    if request.method() != Method::CONNECT {
+        return Err(Refusal::NotConnect);
+    }
+    let target = request.uri().authority().and_then(|authority| destination(authority.as_str())).ok_or(Refusal::BadAuthority)?;
+    tracing::Span::current().record("destination", format!("{}:{}", target.0, target.1));
+    let admission =
+        shared.registry.admit(request.headers().get(header::PROXY_AUTHORIZATION), &target).map_err(|refused| match refused {
+            Admit::Unauthenticated => Refusal::Unauthenticated,
+            Admit::NotNamed => Refusal::NotNamed,
+        })?;
+    Ok((admission, target))
+}
