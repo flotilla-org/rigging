@@ -8,11 +8,12 @@ pub mod config;
 mod connector;
 mod control;
 pub mod drive;
+mod lifetime;
 mod proxy;
 mod registry;
 mod terminate;
 
-use std::{io, net::SocketAddr, sync::Arc};
+use std::{io, net::SocketAddr, sync::Arc, time::Duration};
 
 use rigging_http_serve::{Caller, UnixServer};
 use rustls::{
@@ -21,10 +22,15 @@ use rustls::{
     pki_types::CertificateDer,
     pki_types::pem::PemObject,
 };
-use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
+use tokio::{
+    net::TcpListener,
+    sync::{mpsc, watch},
+    task::JoinHandle,
+    time::Instant,
+};
 use uuid::Uuid;
 
-use crate::{authority::Authority, config::Config, registry::Registry};
+use crate::{authority::Authority, config::Config, lifetime::Lifetime, registry::Registry};
 
 /// What every connection shares.
 pub(crate) struct Shared {
@@ -44,12 +50,14 @@ impl Shared {
     }
 }
 
-/// A running proxy. Dropping it leaves its tasks running until the runtime
-/// stops; [`Running::stop`] ends them.
+/// A running proxy. Dropping it ends it at once; [`Running::stop`] gives open
+/// connections the grace.
 pub struct Running {
     address: SocketAddr,
     boot_id: String,
-    stop: watch::Sender<bool>,
+    grace: Duration,
+    shutdown: watch::Sender<Option<Instant>>,
+    drained: mpsc::Receiver<()>,
     tasks: Vec<JoinHandle<io::Result<()>>>,
 }
 
@@ -63,7 +71,7 @@ impl Running {
         let boot_id = Uuid::new_v4().to_string();
         let shared = Arc::new(Shared {
             boot_id: boot_id.clone(),
-            registry: Registry::new(config.lease()),
+            registry: Registry::new(config.lease(), config.grace()),
             authority,
             upstream_tls,
             upstream_h1,
@@ -72,16 +80,17 @@ impl Running {
         let listener = TcpListener::bind(config.listen).await?;
         let address = listener.local_addr()?;
         let control = UnixServer::bind(&config.control_socket, 0o600).await?;
-        let (stop, stopped) = watch::channel(false);
+        let (shutdown, stopping) = watch::channel(None);
+        let (drain, drained) = mpsc::channel(1);
         let router = control::router(shared.clone());
-        let mut control_stopped = stopped.clone();
+        let mut control_stopping = stopping.clone();
         let tasks = vec![
             tokio::spawn(control.serve(router, Caller::<()>::Unix, async move {
-                let _ = control_stopped.wait_for(|stop| *stop).await;
+                let _ = control_stopping.wait_for(Option::is_some).await;
             })),
-            tokio::spawn(proxy::serve(listener, shared, stopped)),
+            tokio::spawn(proxy::serve(listener, shared, Lifetime::new(stopping, drain))),
         ];
-        Ok(Self { address, boot_id, stop, tasks })
+        Ok(Self { address, boot_id, grace: config.grace(), shutdown, drained, tasks })
     }
 
     pub fn address(&self) -> SocketAddr {
@@ -92,12 +101,15 @@ impl Running {
         &self.boot_id
     }
 
-    /// Stops accepting, and ends the control API and every connection.
-    pub async fn stop(self) -> io::Result<()> {
-        let _ = self.stop.send(true);
+    /// Stops accepting and ends the control API, then waits for open
+    /// connections to finish, closing those still open after the grace.
+    pub async fn stop(mut self) -> io::Result<()> {
+        self.shutdown.send_replace(Some(Instant::now() + self.grace));
         for task in self.tasks {
             task.await.map_err(io::Error::other)??;
         }
+        // Every connection's task holds a sender; none is left once all have closed.
+        let _ = self.drained.recv().await;
         Ok(())
     }
 }

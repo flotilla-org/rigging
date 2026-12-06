@@ -28,6 +28,7 @@ use tracing::{Instrument, field::Empty, info, info_span, warn};
 use crate::{
     Shared, authority,
     connector::{self, bare},
+    lifetime::Lifetime,
     proxy::{Body, Refusal},
     registry::{Admission, Target},
 };
@@ -62,6 +63,7 @@ fn tls_error(error: &io::Error) -> &'static str {
 
 struct Connection {
     shared: Arc<Shared>,
+    lifetime: Lifetime,
     admission: Admission,
     target: Target,
     destination: String,
@@ -73,7 +75,22 @@ struct Connection {
 /// Ends the client's TLS and serves its requests until either side closes.
 /// The client is offered HTTP/2 only when the destination chose it, so
 /// neither side speaks HTTP/2 unless both can.
-pub async fn serve(shared: Arc<Shared>, admission: Admission, target: Target, upgraded: Upgraded, upstream: Upstream) {
+pub async fn serve(shared: Arc<Shared>, lifetime: Lifetime, admission: Admission, target: Target, upgraded: Upgraded, upstream: Upstream) {
+    let ended = lifetime.clone();
+    tokio::select! {
+        () = serve_until_closed(shared, lifetime, admission, target, upgraded, upstream) => {},
+        () = ended.ended() => info!("terminated connection closed after the grace"),
+    }
+}
+
+async fn serve_until_closed(
+    shared: Arc<Shared>,
+    lifetime: Lifetime,
+    admission: Admission,
+    target: Target,
+    upgraded: Upgraded,
+    upstream: Upstream,
+) {
     let alpn =
         if upstream.get_ref().1.alpn_protocol() == Some(H2) { vec![H2.to_vec(), b"http/1.1".to_vec()] } else { vec![b"http/1.1".to_vec()] };
     let mut misdirected = false;
@@ -98,7 +115,7 @@ pub async fn serve(shared: Arc<Shared>, admission: Admission, target: Target, up
         Err(refusal) => warn!(?refusal, "upstream HTTP handshake failed"),
     }
     let destination = format!("{}:{}", target.0, target.1);
-    let connection = Arc::new(Connection { shared, admission, target, destination, misdirected, pool });
+    let connection = Arc::new(Connection { shared, lifetime, admission, target, destination, misdirected, pool });
     let service = service_fn(move |request| forward(connection.clone(), request));
     let client_h2 = tls.get_ref().1.alpn_protocol() == Some(H2);
     let io = TokioIo::new(tls);
@@ -179,15 +196,22 @@ async fn send_upgrade(
         return Ok(response.map(|body| body.boxed()));
     }
     let upstream_side = hyper::upgrade::on(&mut response);
+    let lifetime = connection.lifetime.clone();
     tokio::spawn(
         async move {
-            match tokio::try_join!(client_side, upstream_side) {
-                Ok((client, upstream)) => {
-                    if let Err(error) = copy_bidirectional(&mut TokioIo::new(client), &mut TokioIo::new(upstream)).await {
-                        info!(%error, "upgraded connection ended");
+            let splice = async {
+                match tokio::try_join!(client_side, upstream_side) {
+                    Ok((client, upstream)) => {
+                        if let Err(error) = copy_bidirectional(&mut TokioIo::new(client), &mut TokioIo::new(upstream)).await {
+                            info!(%error, "upgraded connection ended");
+                        }
                     }
+                    Err(error) => info!(%error, "upgrade not completed"),
                 }
-                Err(error) => info!(%error, "upgrade not completed"),
+            };
+            tokio::select! {
+                () = splice => {},
+                () = lifetime.ended() => info!("upgraded connection closed after the grace"),
             }
         }
         .in_current_span(),

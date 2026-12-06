@@ -79,6 +79,14 @@ PUT    /v1/bindings/{id}        { "client", "credential" }
 DELETE /v1/{clients,credentials,bindings}/{id}
 ```
 
+`boot_id` changes at every start, and a start forgets every object. A client
+put renews its lease; once the lease lapses its new connections are refused
+(407), and its open ones (tunnels, terminated connections, upgrades) close
+after `grace_seconds`, as they do when the client is deleted or the proxy
+stops. A credential put must be identical to the one held (a no-op) or of a
+newer generation, else 409; the next request uses the newest. An open
+stream keeps the header it was sent with.
+
 On a terminated destination a request gets a credential's header when its
 client is bound to the credential, the credential names the destination and
 has not expired. Any header of that name the client sent is replaced.
@@ -91,8 +99,12 @@ fails to decode as a credential is refused without quoting it.
 puts one client (with a fresh random secret), one credential and their
 binding, then runs the command with `HTTPS_PROXY`, `https_proxy` and the CA
 variables set; without a command it waits for a signal. `--env-file` writes
-the same variables (mode 0600) for a harness started elsewhere. The objects
-are deleted when it ends.
+the same variables (mode 0600) for a harness started elsewhere. While it
+runs it checks the proxy and the material file every `poll_seconds` (5):
+it renews the client's lease at half its length, puts everything again
+(with the same client secret) when the boot id changes, and puts the
+credential with a newer generation (milliseconds since the epoch) when the
+file changes. The objects are deleted when it ends.
 
 ```toml
 control_socket = "/run/user/1000/purser/control.sock"

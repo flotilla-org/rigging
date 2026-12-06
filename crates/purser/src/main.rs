@@ -65,7 +65,7 @@ mod cli {
             }
             Command::Drive { config, env_file, command } => {
                 let config = DriveConfig::load(&config)?;
-                let status = drive::run(&config, env_file.as_deref(), &command).await?;
+                let status = drive::run(config, env_file.as_deref(), &command).await?;
                 Ok(match status.and_then(|status| status.code()) {
                     Some(code) => ExitCode::from(code as u8),
                     None if status.is_some_and(|status| !status.success()) => ExitCode::FAILURE,

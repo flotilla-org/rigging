@@ -87,6 +87,15 @@ impl Lab {
         Self { dir, config, proxy, control, upstream_certificate, upstream_ca }
     }
 
+    /// Stops the proxy, letting open connections have the grace, and starts
+    /// a new one on the same control socket, which knows nothing.
+    pub async fn restart(self) -> Self {
+        let Self { dir, config, proxy, control, upstream_certificate, upstream_ca } = self;
+        proxy.stop().await.expect("proxy stops");
+        let proxy = Running::start(&config).await.expect("proxy starts again");
+        Self { dir, config, proxy, control, upstream_certificate, upstream_ca }
+    }
+
     pub fn proxy_ca(&self) -> &Path {
         &self.config.ca_certificate
     }
@@ -225,6 +234,39 @@ where
     let (sender, connection) = client_http1::handshake(TokioIo::new(io)).await.expect("HTTP/1.1 handshake");
     tokio::spawn(connection.with_upgrades());
     sender
+}
+
+/// A driver's configuration for one client terminating `upstream`, with
+/// `extra` top-level keys.
+pub fn drive_config(lab: &Lab, upstream: &Upstream, token: &Path, extra: &str) -> purser::drive::DriveConfig {
+    let config = format!(
+        r#"
+        control_socket = "{control}"
+        proxy = "{proxy}"
+        ca_certificate = "{ca}"
+        client = "harness"
+        private = ["{authority}"]
+        {extra}
+        [[destination]]
+        host = "localhost"
+        port = {port}
+        action = "terminate"
+        [credential]
+        id = "token"
+        destinations = ["{authority}"]
+        header = {{ name = "authorization", form = "bearer" }}
+        material_file = "{token}"
+        [harness.env]
+        CLAUDE_CODE_OAUTH_TOKEN = "placeholder"
+        "#,
+        control = lab.config.control_socket.display(),
+        proxy = lab.proxy.address(),
+        ca = lab.proxy_ca().display(),
+        port = upstream.address.port(),
+        authority = upstream.authority(),
+        token = token.display(),
+    );
+    toml::from_str(&config).expect("driver config")
 }
 
 /// A client whose secret is [`SECRET`].

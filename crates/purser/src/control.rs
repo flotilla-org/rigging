@@ -100,5 +100,6 @@ fn deleted(found: bool) -> Response {
 fn refusal(error: PutError) -> Response {
     match error {
         PutError::Invalid(message) => JSON.error_code(StatusCode::BAD_REQUEST, "invalid", message),
+        PutError::Conflict(message) => JSON.error_code(StatusCode::CONFLICT, "stale_generation", message),
     }
 }

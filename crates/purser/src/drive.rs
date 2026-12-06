@@ -9,7 +9,8 @@ use std::{
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     process::ExitStatus,
-    time::{SystemTime, UNIX_EPOCH},
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use purser_types::{Binding, Client, Control, Credential, Destination, Header, Material};
@@ -19,7 +20,10 @@ use time::OffsetDateTime;
 use tokio::{
     process::Command,
     signal::unix::{SignalKind, signal},
+    task::JoinHandle,
+    time::{Instant, MissedTickBehavior, interval},
 };
+use tracing::{info, warn};
 
 /// The driver's TOML file.
 #[derive(Deserialize, Debug)]
@@ -43,6 +47,13 @@ pub struct DriveConfig {
     pub credential: CredentialFile,
     #[serde(default)]
     pub harness: Harness,
+    /// How often the proxy and the material file are checked.
+    #[serde(default = "default_poll_seconds")]
+    pub poll_seconds: u64,
+}
+
+fn default_poll_seconds() -> u64 {
+    5
 }
 
 #[derive(Deserialize, Debug)]
@@ -91,20 +102,17 @@ impl DriveConfig {
 /// Puts the objects, runs `command` (or, without one, waits for a signal)
 /// with the harness's variables set, then deletes the objects. Returns the
 /// command's status.
-pub async fn run(config: &DriveConfig, env_file: Option<&Path>, command: &[String]) -> io::Result<Option<ExitStatus>> {
-    let control = Control::new(&config.control_socket).map_err(io::Error::other)?;
-    let secret = secret()?;
-    put_all(&control, config, &secret).await?;
-    let env = harness_env(config, &secret);
+pub async fn run(config: DriveConfig, env_file: Option<&Path>, command: &[String]) -> io::Result<Option<ExitStatus>> {
+    let driver = Driver::start(config).await?;
     let result = async {
         if let Some(path) = env_file {
-            write_env_file(path, &env)?;
+            write_env_file(path, driver.env())?;
         }
         if command.is_empty() {
             wait_for_signal().await?;
             return Ok(None);
         }
-        let mut child = Command::new(&command[0]).args(&command[1..]).envs(&env).spawn()?;
+        let mut child = Command::new(&command[0]).args(&command[1..]).envs(driver.env()).spawn()?;
         tokio::select! {
             status = child.wait() => status.map(Some),
             result = wait_for_signal() => {
@@ -115,36 +123,128 @@ pub async fn run(config: &DriveConfig, env_file: Option<&Path>, command: &[Strin
         }
     }
     .await;
-    take_down(&control, config).await;
+    driver.stop().await;
     result
 }
 
-async fn put_all(control: &Control, config: &DriveConfig, secret: &str) -> io::Result<()> {
-    let client = Client {
-        group: config.group.clone(),
-        credential_sha256: hex(&Sha256::digest(secret.as_bytes())),
-        destinations: config.destinations.clone(),
-        private: config.private.clone(),
-        lease_seconds: config.lease_seconds,
-    };
-    control.put_client(&config.client, &client).await.map_err(io::Error::other)?;
-    control.put_credential(&config.credential.id, &credential(&config.credential)?).await.map_err(io::Error::other)?;
-    let binding = Binding { client: config.client.clone(), credential: config.credential.id.clone() };
-    control.put_binding(&config.binding(), &binding).await.map_err(io::Error::other)?;
-    Ok(())
+/// The objects put, and kept: the client's lease renewed at half its
+/// length, everything put again when the proxy's boot id changes, and the
+/// credential put with a newer generation when its material file changes.
+pub struct Driver {
+    config: Arc<DriveConfig>,
+    env: BTreeMap<String, String>,
+    keeper: JoinHandle<()>,
 }
 
-fn credential(file: &CredentialFile) -> io::Result<Credential> {
-    let material = fs::read_to_string(&file.material_file)?.trim_end().to_owned();
-    // Milliseconds since the epoch, so a restarted driver still puts a newer generation.
-    let generation = SystemTime::now().duration_since(UNIX_EPOCH).map_err(io::Error::other)?.as_millis() as u64;
-    Ok(Credential {
-        destinations: file.destinations.clone(),
-        header: file.header.clone(),
-        material: Material(material),
-        generation,
-        expires_at: file.expires_at,
-    })
+impl Driver {
+    pub async fn start(config: DriveConfig) -> io::Result<Self> {
+        let config = Arc::new(config);
+        let control = Control::new(&config.control_socket).map_err(io::Error::other)?;
+        let secret = secret()?;
+        let mut state = Kept { secret, material: String::new(), generation: 0, boot_id: String::new(), renew_at: Instant::now() };
+        state.read_material(&config)?;
+        state.put_all(&control, &config).await?;
+        let env = harness_env(&config, &state.secret);
+        let keeper = tokio::spawn(keep(control, config.clone(), state));
+        Ok(Self { config, env, keeper })
+    }
+
+    /// The harness's variables.
+    pub fn env(&self) -> &BTreeMap<String, String> {
+        &self.env
+    }
+
+    /// Stops keeping the objects and deletes them.
+    pub async fn stop(self) {
+        self.keeper.abort();
+        if let Ok(control) = Control::new(&self.config.control_socket) {
+            take_down(&control, &self.config).await;
+        }
+    }
+}
+
+struct Kept {
+    secret: String,
+    material: String,
+    generation: u64,
+    boot_id: String,
+    renew_at: Instant,
+}
+
+impl Kept {
+    /// Reads the material file; true when it changed, with a newer generation.
+    fn read_material(&mut self, config: &DriveConfig) -> io::Result<bool> {
+        let material = fs::read_to_string(&config.credential.material_file)?.trim_end().to_owned();
+        if material == self.material {
+            return Ok(false);
+        }
+        self.material = material;
+        // Milliseconds since the epoch, so a restarted driver still puts a newer generation.
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(io::Error::other)?.as_millis() as u64;
+        self.generation = now.max(self.generation + 1);
+        Ok(true)
+    }
+
+    fn credential(&self, file: &CredentialFile) -> Credential {
+        Credential {
+            destinations: file.destinations.clone(),
+            header: file.header.clone(),
+            material: Material(self.material.clone()),
+            generation: self.generation,
+            expires_at: file.expires_at,
+        }
+    }
+
+    async fn put_client(&mut self, control: &Control, config: &DriveConfig) -> io::Result<()> {
+        let client = Client {
+            group: config.group.clone(),
+            credential_sha256: hex(&Sha256::digest(self.secret.as_bytes())),
+            destinations: config.destinations.clone(),
+            private: config.private.clone(),
+            lease_seconds: config.lease_seconds,
+        };
+        let lease = control.put_client(&config.client, &client).await.map_err(io::Error::other)?;
+        let remaining = (lease.lease_expires_at - OffsetDateTime::now_utc()).max(time::Duration::ZERO);
+        self.renew_at = Instant::now() + Duration::try_from(remaining / 2).unwrap_or_default();
+        Ok(())
+    }
+
+    async fn put_all(&mut self, control: &Control, config: &DriveConfig) -> io::Result<()> {
+        let boot_id = control.status().await.map_err(io::Error::other)?.boot_id;
+        self.put_client(control, config).await?;
+        control.put_credential(&config.credential.id, &self.credential(&config.credential)).await.map_err(io::Error::other)?;
+        let binding = Binding { client: config.client.clone(), credential: config.credential.id.clone() };
+        control.put_binding(&config.binding(), &binding).await.map_err(io::Error::other)?;
+        // Only now, so a put that failed is tried again on the next tick.
+        self.boot_id = boot_id;
+        Ok(())
+    }
+
+    async fn tick(&mut self, control: &Control, config: &DriveConfig) -> io::Result<()> {
+        if control.status().await.map_err(io::Error::other)?.boot_id != self.boot_id {
+            info!("the proxy restarted; putting the objects again");
+            return self.put_all(control, config).await;
+        }
+        if self.read_material(config)? {
+            info!(generation = self.generation, "material changed; putting a new generation");
+            control.put_credential(&config.credential.id, &self.credential(&config.credential)).await.map_err(io::Error::other)?;
+        }
+        if Instant::now() >= self.renew_at {
+            self.put_client(control, config).await?;
+        }
+        Ok(())
+    }
+}
+
+async fn keep(control: Control, config: Arc<DriveConfig>, mut state: Kept) {
+    let mut ticks = interval(Duration::from_secs(config.poll_seconds));
+    ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        ticks.tick().await;
+        if let Err(error) = state.tick(&control, &config).await {
+            warn!(%error, "keeping the proxy's objects failed; trying again");
+        }
+    }
 }
 
 async fn take_down(control: &Control, config: &DriveConfig) {

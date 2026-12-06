@@ -8,6 +8,8 @@ use std::{
     time::Duration,
 };
 
+use tokio::{sync::watch, time::Instant};
+
 use base64::{Engine, engine::general_purpose::STANDARD};
 use http::{HeaderName, HeaderValue};
 use purser_types::{Action, Binding, Client, Credential, Form, destination};
@@ -26,6 +28,7 @@ const RESERVED_HEADERS: &[&str] =
 pub struct Registry {
     state: Mutex<State>,
     lease: Duration,
+    grace: Duration,
 }
 
 #[derive(Default)]
@@ -40,6 +43,10 @@ struct ClientEntry {
     hash: [u8; 32],
     destinations: HashMap<Target, Action>,
     private: HashSet<Target>,
+    /// New connections are refused from here on.
+    expires: Instant,
+    /// Open connections close at this: the lease's end plus the grace.
+    close: watch::Sender<Instant>,
 }
 
 struct CredentialEntry {
@@ -53,6 +60,7 @@ struct CredentialEntry {
 #[derive(Debug)]
 pub enum PutError {
     Invalid(&'static str),
+    Conflict(&'static str),
 }
 
 /// A client let through `CONNECT`.
@@ -63,19 +71,21 @@ pub struct Admission {
     pub action: Action,
     /// The client lets the destination resolve to a private address.
     pub private: bool,
+    /// When the client's open connections must close.
+    pub close: watch::Receiver<Instant>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Admit {
-    /// Missing, malformed or unknown client credential.
+    /// Missing, malformed or unknown client credential, or an expired lease.
     Unauthenticated,
     /// The client does not name the destination.
     NotNamed,
 }
 
 impl Registry {
-    pub fn new(lease: Duration) -> Self {
-        Self { state: Mutex::default(), lease }
+    pub fn new(lease: Duration, grace: Duration) -> Self {
+        Self { state: Mutex::default(), lease, grace }
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
@@ -100,13 +110,25 @@ impl Registry {
             .collect::<Option<_>>()
             .ok_or(PutError::Invalid("a private destination is not host:port"))?;
         let lease = spec.lease_seconds.map(Duration::from_secs).unwrap_or(self.lease);
-        let expires_at = OffsetDateTime::now_utc() + lease;
-        self.state().clients.insert(id.to_owned(), ClientEntry { spec, hash, destinations, private });
-        Ok(expires_at)
+        let expires = Instant::now() + lease;
+        let mut state = self.state();
+        // A renewal moves the deadline of the connections already open.
+        let close = match state.clients.remove(id) {
+            Some(held) => {
+                held.close.send_replace(expires + self.grace);
+                held.close
+            }
+            None => watch::Sender::new(expires + self.grace),
+        };
+        state.clients.insert(id.to_owned(), ClientEntry { spec, hash, destinations, private, expires, close });
+        Ok(OffsetDateTime::now_utc() + lease)
     }
 
+    /// Removes the client; its open connections close after the grace.
     pub fn delete_client(&self, id: &str) -> bool {
-        self.state().clients.remove(id).is_some()
+        let Some(held) = self.state().clients.remove(id) else { return false };
+        held.close.send_replace(Instant::now() + self.grace);
+        true
     }
 
     pub fn put_credential(&self, id: &str, spec: Credential) -> Result<(), PutError> {
@@ -131,7 +153,16 @@ impl Registry {
         };
         let mut value = HeaderValue::from_str(&text).map_err(|_| PutError::Invalid("the material is not a valid header value"))?;
         value.set_sensitive(true);
-        self.state().credentials.insert(id.to_owned(), CredentialEntry { spec, destinations, name, value });
+        let mut state = self.state();
+        if let Some(held) = state.credentials.get(id) {
+            if held.spec == spec {
+                return Ok(());
+            }
+            if spec.generation <= held.spec.generation {
+                return Err(PutError::Conflict("a credential put must be identical or of a newer generation"));
+            }
+        }
+        state.credentials.insert(id.to_owned(), CredentialEntry { spec, destinations, name, value });
         Ok(())
     }
 
@@ -155,17 +186,24 @@ impl Registry {
     pub fn admit(&self, proxy_authorization: Option<&HeaderValue>, target: &Target) -> Result<Admission, Admit> {
         let (id, secret) = proxy_authorization.and_then(basic).ok_or(Admit::Unauthenticated)?;
         let state = self.state();
-        let entry = state.clients.get(&id).ok_or(Admit::Unauthenticated)?;
+        let entry = state.clients.get(&id).filter(|entry| Instant::now() < entry.expires).ok_or(Admit::Unauthenticated)?;
         let presented: [u8; 32] = Sha256::digest(secret.as_bytes()).into();
         if !bool::from(presented.ct_eq(&entry.hash)) {
             return Err(Admit::Unauthenticated);
         }
         let action = *entry.destinations.get(target).ok_or(Admit::NotNamed)?;
-        Ok(Admission { client: id, group: entry.spec.group.clone(), action, private: entry.private.contains(target) })
+        Ok(Admission {
+            group: entry.spec.group.clone(),
+            action,
+            private: entry.private.contains(target),
+            close: entry.close.subscribe(),
+            client: id,
+        })
     }
 
     /// Checks again, for one request inside a terminated connection, that the
-    /// client still terminates `target`, and returns the headers the request
+    /// client still terminates `target` (a lapsed lease does not stop requests
+    /// on a connection already open; its closing does), and returns the headers the request
     /// gets, in credential id order: each from a credential bound to the
     /// client that names the target and has not expired.
     pub fn request(&self, client: &str, target: &Target) -> Result<Vec<(HeaderName, HeaderValue)>, Admit> {

@@ -61,6 +61,7 @@ async fn each_header_form_is_written_as_named() {
         (Form::Basic { username: "x-access-token".into() }, "Basic eC1hY2Nlc3MtdG9rZW46czNjcmV0"),
         (Form::Raw, "s3cret"),
     ] {
+        let _ = lab.control.delete_credential("token").await;
         lab.credential("token", &upstream.authority(), form, "s3cret").await;
         let echo = get(&lab, &upstream, "harness", None).await;
         assert_eq!(header_values(&echo, "authorization"), [expected]);
@@ -129,33 +130,7 @@ async fn the_driver_points_a_harness_at_the_proxy_and_takes_its_objects_down() {
     let upstream = lab.upstream(&[b"http/1.1"], echo_headers()).await;
     let work = private_dir(lab.dir.path(), "driver");
     std::fs::write(work.join("token"), "real-token\n").expect("material");
-    let config = format!(
-        r#"
-        control_socket = "{control}"
-        proxy = "{proxy}"
-        ca_certificate = "{ca}"
-        client = "harness"
-        private = ["{authority}"]
-        [[destination]]
-        host = "localhost"
-        port = {port}
-        action = "terminate"
-        [credential]
-        id = "token"
-        destinations = ["{authority}"]
-        header = {{ name = "authorization", form = "bearer" }}
-        material_file = "{token}"
-        [harness.env]
-        CLAUDE_CODE_OAUTH_TOKEN = "placeholder"
-        "#,
-        control = lab.config.control_socket.display(),
-        proxy = lab.proxy.address(),
-        ca = lab.proxy_ca().display(),
-        port = upstream.address.port(),
-        authority = upstream.authority(),
-        token = work.join("token").display(),
-    );
-    let config: purser::drive::DriveConfig = toml::from_str(&config).expect("driver config");
+    let config = drive_config(&lab, &upstream, &work.join("token"), "");
     let out = work.join("echo.json");
     let script = format!(
         r#"unset NO_PROXY no_proxy; curl -sS --fail --cacert "$NODE_EXTRA_CA_CERTS" -H "authorization: Bearer $CLAUDE_CODE_OAUTH_TOKEN" https://{}/ > {}"#,
@@ -163,7 +138,7 @@ async fn the_driver_points_a_harness_at_the_proxy_and_takes_its_objects_down() {
         out.display()
     );
 
-    let status = purser::drive::run(&config, None, &["sh".into(), "-c".into(), script]).await.expect("driver runs");
+    let status = purser::drive::run(config, None, &["sh".into(), "-c".into(), script]).await.expect("driver runs");
 
     assert!(status.is_some_and(|status| status.success()));
     let echo: serde_json::Value = serde_json::from_slice(&std::fs::read(out).expect("echo")).expect("JSON");

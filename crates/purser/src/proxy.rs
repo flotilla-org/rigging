@@ -10,37 +10,40 @@ use http_body_util::{BodyExt, Full, combinators::BoxBody};
 use hyper::{body::Incoming, server::conn::http1, service::service_fn};
 use hyper_util::rt::TokioIo;
 use purser_types::{Action, destination};
-use tokio::{io::copy_bidirectional, net::TcpListener, sync::watch};
+use tokio::{io::copy_bidirectional, net::TcpListener};
 use tracing::{Instrument, field::Empty, info, info_span, warn};
 
 use crate::{
     Shared, connector,
+    lifetime::Lifetime,
     registry::{Admission, Admit, Target},
     terminate,
 };
 
 pub type Body = BoxBody<Bytes, hyper::Error>;
 
-pub async fn serve(listener: TcpListener, shared: Arc<Shared>, mut stopped: watch::Receiver<bool>) -> io::Result<()> {
+/// Accepts until the proxy stops. `lifetime` is the proxy's: each
+/// connection's tasks hold a copy, narrowed to its client once admitted.
+pub async fn serve(listener: TcpListener, shared: Arc<Shared>, lifetime: Lifetime) -> io::Result<()> {
     loop {
         let (stream, peer) = tokio::select! {
             accepted = listener.accept() => accepted?,
-            _ = stopped.wait_for(|stop| *stop) => return Ok(()),
+            () = lifetime.stopping() => return Ok(()),
         };
         let shared = shared.clone();
-        let stopped = stopped.clone();
+        let lifetime = lifetime.clone();
         tokio::spawn(async move {
+            let ended = lifetime.clone();
             let service = service_fn(move |request| {
-                let shared = shared.clone();
-                async move { Ok::<_, Infallible>(connect(shared, request).await) }
+                let (shared, lifetime) = (shared.clone(), lifetime.clone());
+                async move { Ok::<_, Infallible>(connect(shared, lifetime, request).await) }
             });
             let connection = http1::Builder::new().serve_connection(TokioIo::new(stream), service).with_upgrades();
-            let mut stopped = stopped;
             tokio::select! {
                 result = connection => if let Err(error) = result {
                     info!(%peer, %error, "client connection ended");
                 },
-                _ = stopped.wait_for(|stop| *stop) => {},
+                () = ended.ended() => {},
             }
         });
     }
@@ -106,7 +109,7 @@ pub fn full(text: &'static str) -> Body {
     Full::new(Bytes::from_static(text.as_bytes())).map_err(|never| match never {}).boxed()
 }
 
-async fn connect(shared: Arc<Shared>, request: Request<Incoming>) -> Response<Body> {
+async fn connect(shared: Arc<Shared>, lifetime: Lifetime, request: Request<Incoming>) -> Response<Body> {
     let span = info_span!("connect", client = Empty, group = Empty, destination = Empty, action = Empty, status = Empty);
     let response = async {
         let (admission, target) = match admit(&shared, &request) {
@@ -119,19 +122,26 @@ async fn connect(shared: Arc<Shared>, request: Request<Incoming>) -> Response<Bo
             span.record("group", group.as_str());
         }
         span.record("action", admission.action.as_str());
+        let lifetime = lifetime.for_client(admission.close.clone());
         match admission.action {
             Action::Tunnel => match connector::connect(&target, shared.rules(&admission)).await {
                 Ok(mut upstream) => {
                     tokio::spawn(
                         async move {
                             // Nothing is read before splicing, so a server that speaks first is heard.
-                            match hyper::upgrade::on(request).await {
-                                Ok(upgraded) => {
-                                    if let Err(error) = copy_bidirectional(&mut TokioIo::new(upgraded), &mut upstream).await {
-                                        info!(%error, "tunnel ended");
+                            let splice = async {
+                                match hyper::upgrade::on(request).await {
+                                    Ok(upgraded) => {
+                                        if let Err(error) = copy_bidirectional(&mut TokioIo::new(upgraded), &mut upstream).await {
+                                            info!(%error, "tunnel ended");
+                                        }
                                     }
+                                    Err(error) => warn!(%error, "CONNECT upgrade failed"),
                                 }
-                                Err(error) => warn!(%error, "CONNECT upgrade failed"),
+                            };
+                            tokio::select! {
+                                () = splice => {},
+                                () = lifetime.ended() => info!("tunnel closed after the grace"),
                             }
                         }
                         .in_current_span(),
@@ -146,7 +156,7 @@ async fn connect(shared: Arc<Shared>, request: Request<Incoming>) -> Response<Bo
                     tokio::spawn(
                         async move {
                             match hyper::upgrade::on(request).await {
-                                Ok(upgraded) => terminate::serve(shared, admission, target, upgraded, upstream).await,
+                                Ok(upgraded) => terminate::serve(shared, lifetime, admission, target, upgraded, upstream).await,
                                 Err(error) => warn!(%error, "CONNECT upgrade failed"),
                             }
                         }
