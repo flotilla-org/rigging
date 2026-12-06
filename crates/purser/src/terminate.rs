@@ -71,6 +71,7 @@ struct Connection {
     destination: String,
     /// The client's TLS asked for another name than the CONNECT's host.
     misdirected: bool,
+    sni: String,
     pool: Arc<Pool>,
 }
 
@@ -96,11 +97,13 @@ async fn serve_until_closed(
     let alpn =
         if upstream.get_ref().1.alpn_protocol() == Some(H2) { vec![H2.to_vec(), b"http/1.1".to_vec()] } else { vec![b"http/1.1".to_vec()] };
     let mut misdirected = false;
+    let mut sni = String::new();
     let accepted = authority::accept(TokioIo::new(upgraded), |hello| {
         // The leaf names what the client asked for, so a mismatch reaches
         // HTTP and is answered with 421 rather than failing the handshake.
         let name = hello.server_name().map(str::to_ascii_lowercase).unwrap_or_else(|| bare(&target.0).to_owned());
         misdirected = name != bare(&target.0);
+        sni.clone_from(&name);
         shared.authority.server_config(&name, !misdirected, alpn)
     })
     .await;
@@ -117,7 +120,7 @@ async fn serve_until_closed(
         Err(refusal) => warn!(?refusal, "upstream HTTP handshake failed"),
     }
     let destination = format!("{}:{}", target.0, target.1);
-    let connection = Arc::new(Connection { shared, lifetime, admission, target, destination, misdirected, pool });
+    let connection = Arc::new(Connection { shared, lifetime, admission, target, destination, misdirected, sni, pool });
     let service = service_fn(move |request| forward(connection.clone(), request));
     let client_h2 = tls.get_ref().1.alpn_protocol() == Some(H2);
     let io = TokioIo::new(tls);
@@ -150,8 +153,16 @@ async fn forward(connection: Arc<Connection>, request: Request<Incoming>) -> Res
 }
 
 async fn send(connection: &Connection, mut request: Request<Incoming>) -> Result<Response<Body>, Refusal> {
-    let authority = request_authority(&request).ok_or(Refusal::Misdirected)?;
-    if connection.misdirected || destination_of(&authority).as_ref() != Some(&connection.target) {
+    let Some(authority) = request_authority(&request) else {
+        info!("misdirected: Host and :authority disagree, or no Host");
+        return Err(Refusal::Misdirected);
+    };
+    if connection.misdirected {
+        info!(sni = connection.sni.as_str(), "misdirected: SNI names another host");
+        return Err(Refusal::Misdirected);
+    }
+    if destination_of(&authority).as_ref() != Some(&connection.target) {
+        info!(authority = authority.as_str(), "misdirected: the request names another host");
         return Err(Refusal::Misdirected);
     }
     let injections = connection

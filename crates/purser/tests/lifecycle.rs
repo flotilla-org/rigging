@@ -254,3 +254,71 @@ async fn a_deleted_clients_open_connection_is_refused_even_after_its_id_is_put_a
     assert_eq!(after_put, StatusCode::FORBIDDEN);
     assert_eq!(fresh, StatusCode::OK);
 }
+
+/// Waits for the proxy to close `stream`, read through whatever layers it
+/// has, and says how long it took.
+async fn closed_through<IO: tokio::io::AsyncRead + Unpin>(stream: &mut IO) -> Duration {
+    let started = Instant::now();
+    let mut buffer = [0; 16];
+    loop {
+        match timeout(PATIENCE, stream.read(&mut buffer)).await.expect("closed in time") {
+            Ok(0) | Err(_) => return started.elapsed(),
+            Ok(_) => {}
+        }
+    }
+}
+
+// Every connection idles: no byte moves either way after it is set up, as
+// with a harness waiting on a quiet server.
+#[tokio::test]
+async fn idle_connections_are_closed_on_the_clients_side_after_the_grace() {
+    let lab = Lab::start_with(|config| config.grace_seconds = 1).await;
+    let (address, _server) = tcp_server(|stream| async move {
+        let _held = stream;
+        std::future::pending::<()>().await;
+    })
+    .await;
+    let silent = format!("localhost:{}", address.port());
+    let upstream = lab.upstream(&[b"http/1.1"], upgrade_then_idle()).await;
+    lab.client("harness", vec![destination(&silent, Action::Tunnel), terminate(&upstream.authority())]).await;
+    let (head, mut tunnel) = lab.connect(&silent, Some(("harness", SECRET))).await;
+    assert_eq!(head.status, 200);
+    let mut terminated = lab.tls(&upstream.authority(), "harness", "localhost", &[b"http/1.1"]).await;
+    let tls = lab.tls(&upstream.authority(), "harness", "localhost", &[b"http/1.1"]).await;
+    let request = Request::get("/socket")
+        .header("host", upstream.authority())
+        .header("connection", "upgrade")
+        .header("upgrade", "websocket")
+        .body(full(""))
+        .expect("request");
+    let mut switched = http1(tls).await.send_request(request).await.expect("response");
+    assert_eq!(switched.status(), StatusCode::SWITCHING_PROTOCOLS);
+    let mut upgraded = hyper_util::rt::TokioIo::new(hyper::upgrade::on(&mut switched).await.expect("client upgrade"));
+
+    lab.control.delete_client("harness").await.expect("deleted");
+    let (tunnel, terminated, upgraded) =
+        tokio::join!(closed_through(&mut tunnel), closed_through(&mut terminated), closed_through(&mut upgraded));
+
+    for (what, elapsed) in [("tunnel", tunnel), ("terminated", terminated), ("upgraded", upgraded)] {
+        assert!(elapsed < Duration::from_secs(3), "{what}: {elapsed:?}");
+    }
+}
+
+/// Switches an upgrade request and then holds the connection without a byte.
+fn upgrade_then_idle() -> Handler {
+    std::sync::Arc::new(|mut request: Request<hyper::body::Incoming>| {
+        Box::pin(async move {
+            let upgraded = hyper::upgrade::on(&mut request);
+            tokio::spawn(async move {
+                let _held = upgraded.await;
+                std::future::pending::<()>().await;
+            });
+            http::Response::builder()
+                .status(StatusCode::SWITCHING_PROTOCOLS)
+                .header("upgrade", "websocket")
+                .header("connection", "upgrade")
+                .body(full(""))
+                .expect("response")
+        })
+    })
+}
