@@ -54,6 +54,8 @@ pub async fn serve(listener: TcpListener, shared: Arc<Shared>, lifetime: Lifetim
 pub enum Refusal {
     NotConnect,
     BadAuthority,
+    /// The host cannot be a TLS server name.
+    BadHost,
     Unauthenticated,
     NotNamed,
     Denied,
@@ -72,7 +74,7 @@ impl Refusal {
         match self {
             Self::NotConnect | Self::NotNamed | Self::Denied | Self::Prohibited | Self::Withdrawn => StatusCode::FORBIDDEN,
             Self::Misdirected => StatusCode::MISDIRECTED_REQUEST,
-            Self::BadAuthority => StatusCode::BAD_REQUEST,
+            Self::BadAuthority | Self::BadHost => StatusCode::BAD_REQUEST,
             Self::Unauthenticated => StatusCode::PROXY_AUTHENTICATION_REQUIRED,
             Self::Upstream(_) => StatusCode::BAD_GATEWAY,
         }
@@ -82,6 +84,7 @@ impl Refusal {
         let (error, details) = match self {
             Self::NotConnect => ("http_request_denied", "only CONNECT is proxied"),
             Self::BadAuthority => ("http_request_error", "CONNECT needs host:port"),
+            Self::BadHost => ("http_request_error", "the host is not a valid TLS server name"),
             Self::Unauthenticated => ("http_request_denied", "missing or unknown client credential"),
             Self::NotNamed => ("http_request_denied", "destination not named for this client"),
             Self::Denied => ("http_request_denied", "destination denied"),
@@ -116,12 +119,8 @@ async fn connect(shared: Arc<Shared>, lifetime: Lifetime, request: Request<Incom
             Ok(admitted) => admitted,
             Err(refusal) => return refusal.respond(),
         };
-        let span = tracing::Span::current();
-        span.record("client", admission.client.as_str());
-        if let Some(group) = &admission.group {
-            span.record("group", group.as_str());
-        }
-        span.record("action", admission.action.as_str());
+        record_client(&admission.client, admission.group.as_deref());
+        tracing::Span::current().record("action", admission.action.as_str());
         let lifetime = lifetime.for_client(admission.close.clone());
         match admission.action {
             Action::Tunnel => match connector::connect(&target, shared.rules(&admission)).await {
@@ -176,6 +175,14 @@ async fn connect(shared: Arc<Shared>, lifetime: Lifetime, request: Request<Incom
     response
 }
 
+fn record_client(client: &str, group: Option<&str>) {
+    let span = tracing::Span::current();
+    span.record("client", client);
+    if let Some(group) = group {
+        span.record("group", group);
+    }
+}
+
 fn admit(shared: &Shared, request: &Request<Incoming>) -> Result<(Admission, Target), Refusal> {
     if request.method() != Method::CONNECT {
         return Err(Refusal::NotConnect);
@@ -185,7 +192,10 @@ fn admit(shared: &Shared, request: &Request<Incoming>) -> Result<(Admission, Tar
     let admission =
         shared.registry.admit(request.headers().get(header::PROXY_AUTHORIZATION), &target).map_err(|refused| match refused {
             Admit::Unauthenticated => Refusal::Unauthenticated,
-            Admit::NotNamed => Refusal::NotNamed,
+            Admit::NotNamed { client, group } => {
+                record_client(&client, group.as_deref());
+                Refusal::NotNamed
+            }
         })?;
     Ok((admission, target))
 }

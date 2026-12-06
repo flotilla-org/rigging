@@ -80,7 +80,7 @@ pub enum Admit {
     /// Missing, malformed or unknown client credential, or an expired lease.
     Unauthenticated,
     /// The client does not name the destination.
-    NotNamed,
+    NotNamed { client: String, group: Option<String> },
 }
 
 impl Registry {
@@ -185,13 +185,15 @@ impl Registry {
     /// may do with `target`.
     pub fn admit(&self, proxy_authorization: Option<&HeaderValue>, target: &Target) -> Result<Admission, Admit> {
         let (id, secret) = proxy_authorization.and_then(basic).ok_or(Admit::Unauthenticated)?;
+        // Hashed before the lookup, so an unknown id takes as long as a wrong secret.
+        let presented: [u8; 32] = Sha256::digest(secret.as_bytes()).into();
         let state = self.state();
         let entry = state.clients.get(&id).filter(|entry| Instant::now() < entry.expires).ok_or(Admit::Unauthenticated)?;
-        let presented: [u8; 32] = Sha256::digest(secret.as_bytes()).into();
         if !bool::from(presented.ct_eq(&entry.hash)) {
             return Err(Admit::Unauthenticated);
         }
-        let action = *entry.destinations.get(target).ok_or(Admit::NotNamed)?;
+        let not_named = || Admit::NotNamed { client: id.clone(), group: entry.spec.group.clone() };
+        let action = *entry.destinations.get(target).ok_or_else(not_named)?;
         Ok(Admission {
             group: entry.spec.group.clone(),
             action,
@@ -210,7 +212,7 @@ impl Registry {
         let state = self.state();
         let entry = state.clients.get(client).ok_or(Admit::Unauthenticated)?;
         if entry.destinations.get(target) != Some(&Action::Terminate) {
-            return Err(Admit::NotNamed);
+            return Err(Admit::NotNamed { client: client.to_owned(), group: entry.spec.group.clone() });
         }
         let now = OffsetDateTime::now_utc();
         let bound: BTreeMap<&str, &CredentialEntry> = state

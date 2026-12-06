@@ -38,13 +38,15 @@ const TLS_TIMEOUT: Duration = Duration::from_secs(10);
 pub type Upstream = TlsStream<TcpStream>;
 
 const H2: &[u8] = b"h2";
+/// Idle HTTP/1.1 connections kept per client connection; more are closed.
+const IDLE_LIMIT: usize = 4;
 
 /// Connects to the destination through the connector and completes TLS
 /// with it, checking its certificate against the destination's name and
 /// offering HTTP/2 unless `h1_only`.
 pub async fn connect(shared: &Shared, admission: &Admission, target: &Target, h1_only: bool) -> Result<Upstream, Refusal> {
     let tcp = connector::connect(target, shared.rules(admission)).await?;
-    let name = ServerName::try_from(bare(&target.0).to_owned()).map_err(|_| Refusal::BadAuthority)?;
+    let name = ServerName::try_from(bare(&target.0).to_owned()).map_err(|_| Refusal::BadHost)?;
     let tls = if h1_only { &shared.upstream_h1 } else { &shared.upstream_tls };
     match timeout(TLS_TIMEOUT, TlsConnector::from(tls.clone()).connect(name, tcp)).await {
         Ok(Ok(tls)) => Ok(tls),
@@ -97,9 +99,9 @@ async fn serve_until_closed(
     let accepted = authority::accept(TokioIo::new(upgraded), |hello| {
         // The leaf names what the client asked for, so a mismatch reaches
         // HTTP and is answered with 421 rather than failing the handshake.
-        let name = hello.server_name().map(str::to_ascii_lowercase).unwrap_or_else(|| target.0.clone());
+        let name = hello.server_name().map(str::to_ascii_lowercase).unwrap_or_else(|| bare(&target.0).to_owned());
         misdirected = name != bare(&target.0);
-        shared.authority.server_config(&name, alpn)
+        shared.authority.server_config(&name, !misdirected, alpn)
     })
     .await;
     let tls = match accepted {
@@ -137,6 +139,8 @@ async fn forward(connection: Arc<Connection>, request: Request<Incoming>) -> Res
         group = admission.group.as_deref(),
         destination = connection.destination.as_str(),
         action = "terminate",
+        method = request.method().as_str(),
+        path = request.uri().path(),
         status = Empty,
     );
     let response = send(&connection, request).instrument(span.clone()).await.unwrap_or_else(Refusal::respond);
@@ -219,7 +223,9 @@ async fn send_upgrade(
     Ok(response.map(|body| body.boxed()))
 }
 
-/// The protocol an HTTP/1.1 request asks to switch to.
+/// The protocol an HTTP/1.1 request asks to switch to. An HTTP/2 extended
+/// CONNECT (a WebSocket over HTTP/2) is never offered to the client, since
+/// hyper's server leaves it off, so clients fall back to HTTP/1.1 upgrades.
 fn upgrade_protocol(request: &Request<Incoming>) -> Option<HeaderValue> {
     let asks = request
         .headers()
@@ -257,10 +263,14 @@ fn fit(request: &mut Request<Incoming>, version: Version, authority: &str) -> Re
 }
 
 /// The authority a request names: its URI's if absolute, else its Host.
+/// A request naming two that differ names none.
 fn request_authority(request: &Request<Incoming>) -> Option<String> {
-    match request.uri().authority() {
-        Some(authority) => Some(authority.as_str().rsplit_once('@').map_or(authority.as_str(), |(_, host)| host).to_owned()),
-        None => Some(request.headers().get(header::HOST)?.to_str().ok()?.to_owned()),
+    let host = request.headers().get(header::HOST).map(|host| host.to_str().ok().map(str::to_ascii_lowercase));
+    match (request.uri().authority(), host) {
+        (_, Some(None)) => None,
+        (Some(authority), Some(Some(host))) if authority.as_str().to_ascii_lowercase() != host => None,
+        (Some(authority), _) => Some(authority.as_str().to_owned()),
+        (None, host) => host.flatten(),
     }
 }
 
@@ -351,7 +361,10 @@ impl Pool {
                     if sender.ready().await.is_ok()
                         && let Some(pool) = pool.upgrade()
                     {
-                        pool.idle.lock().expect("pool").push(sender);
+                        let mut idle = pool.idle.lock().expect("pool");
+                        if idle.len() < IDLE_LIMIT {
+                            idle.push(sender);
+                        }
                     }
                 });
             }

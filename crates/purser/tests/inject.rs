@@ -2,6 +2,8 @@
 
 mod common;
 
+use std::os::unix::fs::PermissionsExt;
+
 use common::*;
 use http::{Request, StatusCode};
 use purser_types::{Binding, Credential, Form, Header, Material};
@@ -144,4 +146,67 @@ async fn the_driver_points_a_harness_at_the_proxy_and_takes_its_objects_down() {
     let echo: serde_json::Value = serde_json::from_slice(&std::fs::read(out).expect("echo")).expect("JSON");
     assert_eq!(header_values(&echo, "authorization"), ["Bearer real-token"]);
     assert_eq!(lab.control.delete_client("harness").await.expect_err("gone").status(), Some(404));
+}
+
+#[tokio::test]
+async fn an_expired_credential_is_not_injected() {
+    let lab = Lab::start().await;
+    let upstream = lab.upstream(&[b"http/1.1"], echo_headers()).await;
+    lab.client("harness", vec![terminate(&upstream.authority())]).await;
+    let expired = Credential {
+        destinations: vec![upstream.authority()],
+        header: Header { name: "authorization".into(), form: Form::Bearer },
+        material: Material("real-token".into()),
+        generation: 1,
+        expires_at: Some(time::OffsetDateTime::now_utc() - time::Duration::minutes(1)),
+    };
+    lab.control.put_credential("token", &expired).await.expect("credential");
+    lab.control.put_binding("b", &Binding { client: "harness".into(), credential: "token".into() }).await.expect("binding");
+
+    let echo = get(&lab, &upstream, "harness", Some("Bearer placeholder")).await;
+
+    assert_eq!(header_values(&echo, "authorization"), ["Bearer placeholder"]);
+}
+
+#[tokio::test]
+async fn a_credential_may_not_be_written_as_a_header_that_frames_the_message() {
+    let lab = Lab::start().await;
+
+    for name in ["host", "Content-Length", "transfer-encoding", "proxy-authorization", "not a header"] {
+        let credential = Credential {
+            destinations: vec!["localhost:443".into()],
+            header: Header { name: name.into(), form: Form::Raw },
+            material: Material("value".into()),
+            generation: 1,
+            expires_at: None,
+        };
+        let refused = lab.control.put_credential("token", &credential).await.expect_err(name);
+        assert_eq!(refused.status(), Some(400), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn an_id_is_one_path_segment_whatever_it_holds() {
+    let lab = Lab::start().await;
+    let upstream = lab.upstream(&[b"http/1.1"], echo_headers()).await;
+    let id = "team/a b?c%d";
+    lab.client(id, vec![terminate(&upstream.authority())]).await;
+
+    let (head, _) = lab.connect(&upstream.authority(), Some((id, SECRET))).await;
+    let deleted = lab.control.delete_client(id).await;
+
+    assert_eq!(head.status, 200);
+    assert!(deleted.is_ok());
+}
+
+#[tokio::test]
+async fn the_ca_tool_makes_a_missing_directory_private() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let missing = dir.path().join("new/ca");
+
+    purser::authority::generate(&missing, "Test CA").expect("CA written");
+
+    let mode = std::fs::metadata(&missing).expect("directory").permissions().mode();
+    assert_eq!(mode & 0o777, 0o700);
+    assert!(missing.join("ca.pem").is_file() && missing.join("ca.key").is_file());
 }

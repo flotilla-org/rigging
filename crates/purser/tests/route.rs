@@ -148,3 +148,20 @@ async fn each_request_inside_a_terminated_connection_is_checked_against_the_curr
 
     assert_eq!(after.status(), StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+async fn an_http2_request_whose_host_disagrees_with_its_authority_is_answered_with_421() {
+    let lab = Lab::start().await;
+    let upstream = lab.upstream(&[b"h2", b"http/1.1"], echo_headers()).await;
+    bound_client(&lab, vec![terminate(&upstream.authority())], &upstream.authority()).await;
+    let tls = lab.tls(&upstream.authority(), "harness", "localhost", &[b"h2"]).await;
+    let mut sender = http2(tls).await;
+
+    let agreeing = Request::get(format!("https://{}/", upstream.authority())).header("host", upstream.authority());
+    let agreeing = sender.send_request(agreeing.body(full("")).expect("request")).await.expect("response");
+    let disagreeing = Request::get(format!("https://{}/", upstream.authority())).header("host", "elsewhere.test");
+    let disagreeing = sender.send_request(disagreeing.body(full("")).expect("request")).await.expect("response");
+
+    assert_eq!(agreeing.status(), StatusCode::OK);
+    assert_eq!(disagreeing.status(), StatusCode::MISDIRECTED_REQUEST);
+}

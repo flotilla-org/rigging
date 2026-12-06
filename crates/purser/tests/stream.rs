@@ -8,7 +8,7 @@ use bytes::Bytes;
 use common::*;
 use http::{Request, Response, StatusCode, Version};
 use http_body_util::BodyExt;
-use hyper::body::Incoming;
+use hyper::body::{Frame, Incoming};
 use hyper_util::rt::TokioIo;
 use purser_types::{Binding, Form};
 use tokio::{
@@ -147,4 +147,70 @@ async fn an_upgrade_is_spliced_as_bytes_once_both_sides_switch() {
 
     assert_eq!(saw, "Bearer real-token");
     assert_eq!(&echo, b"hello");
+}
+
+#[tokio::test]
+async fn a_refused_upgrade_is_answered_as_the_destination_answered() {
+    let lab = Lab::start().await;
+    let refusing: Handler = Arc::new(|_: Request<Incoming>| {
+        Box::pin(async {
+            Response::builder().status(StatusCode::FORBIDDEN).header("x-reason", "no sockets").body(full("no")).expect("response")
+        })
+    });
+    let upstream = lab.upstream(&[b"http/1.1"], refusing).await;
+    bound(&lab, &upstream).await;
+    let tls = lab.tls(&upstream.authority(), "harness", "localhost", &[b"http/1.1"]).await;
+    let request = Request::get("/socket")
+        .header("host", upstream.authority())
+        .header("connection", "upgrade")
+        .header("upgrade", "websocket")
+        .body(full(""))
+        .expect("request");
+
+    let response = http1(tls).await.send_request(request).await.expect("response");
+
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(response.headers()["x-reason"], "no sockets");
+    assert_eq!(response.into_body().collect().await.expect("body").to_bytes(), "no");
+}
+
+#[tokio::test]
+async fn a_trailer_crosses_the_proxy_both_ways() {
+    let lab = Lab::start().await;
+    let upstream = lab.upstream(&[b"h2"], echo_body()).await;
+    bound(&lab, &upstream).await;
+    let tls = lab.tls(&upstream.authority(), "harness", "localhost", &[b"h2"]).await;
+    let mut trailers = http::HeaderMap::new();
+    trailers.insert("grpc-status", "0".parse().expect("value"));
+    let body = frames(vec![Frame::data(Bytes::from_static(b"payload")), Frame::trailers(trailers)]);
+    let request = Request::post(format!("https://{}/rpc", upstream.authority())).header("te", "trailers").body(body).expect("request");
+
+    let response = http2(tls).await.send_request(request).await.expect("response");
+    let echoed = response.into_body().collect().await.expect("body");
+
+    assert_eq!(echoed.trailers().and_then(|trailers| trailers.get("grpc-status")).map(|value| value.as_bytes()), Some(&b"0"[..]));
+    assert_eq!(echoed.to_bytes(), "payload");
+}
+
+#[tokio::test]
+async fn requests_continue_after_the_destination_closes_its_connection() {
+    let lab = Lab::start().await;
+    let closing: Handler = Arc::new(|_: Request<Incoming>| {
+        Box::pin(async { Response::builder().header("connection", "close").body(full("done")).expect("response") })
+    });
+    let upstream = lab.upstream(&[b"http/1.1"], closing).await;
+    bound(&lab, &upstream).await;
+    let tls = lab.tls(&upstream.authority(), "harness", "localhost", &[b"http/1.1"]).await;
+    let mut sender = http1(tls).await;
+    let request = || Request::get("/").header("host", upstream.authority()).body(full("")).expect("request");
+
+    let mut statuses = Vec::new();
+    for _ in 0..3 {
+        let response = sender.send_request(request()).await.expect("response");
+        statuses.push(response.status());
+        response.into_body().collect().await.expect("body");
+        sender.ready().await.expect("client connection still open");
+    }
+
+    assert_eq!(statuses, [StatusCode::OK; 3]);
 }

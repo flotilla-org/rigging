@@ -7,7 +7,7 @@ never holds them. Unix only.
 ## Running
 
 ```sh
-purser ca --dir ~/.config/purser          # ca.pem (give to harnesses) and ca.key (0600)
+purser ca --dir ~/.config/purser          # ca.pem (give to harnesses) and ca.key (0600); makes the directory 0700
 purser serve --config purser.toml
 ```
 
@@ -49,17 +49,20 @@ Either way the upstream is connected before the `CONNECT` is answered, so a
 failure is a status, not a dropped connection. Every upstream connection goes
 through one connector: resolve the name, check each address, connect to
 exactly an address that passed. Private addresses (RFC 1918, CGNAT,
-link-local, IPv6 ULA and link-local) are allowed only for destinations in the
+link-local, `192.0.0.0/24`, `198.18.0.0/15`, IPv6 ULA and link-local,
+local-use NAT64) are allowed only for destinations in the
 client's `private` list. The metadata address (`169.254.169.254`,
-`fd00:ec2::254`), unspecified and multicast addresses, and this host's
-loopback are never reached; `allow_loopback` lets loopback count as private,
+`fd00:ec2::254`), unspecified, `0/8`, `240/4` and multicast addresses, and
+this host's loopback are never reached; NAT64 (`64:ff9b::/96`) and 6to4
+addresses are judged by the IPv4 address inside them; `allow_loopback` lets loopback count as private,
 for tests and single-host labs.
 
 Refusals carry `Proxy-Status` (RFC 9209):
 
 | Status | When |
 | --- | --- |
-| 407 | Missing or unknown client credential |
+| 400 | The CONNECT authority is not `host:port`, or the host cannot be a TLS name |
+| 407 | Missing or unknown client credential, or a lapsed lease |
 | 403 | Destination not named, denied, or resolving only to addresses the client may not reach |
 | 421 | Host, SNI and CONNECT authority disagree on a terminated connection |
 | 502 | Resolving, connecting or completing TLS with the destination failed |

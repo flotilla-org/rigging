@@ -104,8 +104,10 @@ impl Lab {
     pub async fn upstream(&self, alpn: &[&[u8]], handler: Handler) -> Upstream {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("upstream listener");
         let address = listener.local_addr().expect("upstream address");
-        let config =
-            self.upstream_ca.server_config("localhost", alpn.iter().map(|protocol| protocol.to_vec()).collect()).expect("upstream TLS");
+        let config = self
+            .upstream_ca
+            .server_config("localhost", true, alpn.iter().map(|protocol| protocol.to_vec()).collect())
+            .expect("upstream TLS");
         let task = tokio::spawn(async move {
             loop {
                 let Ok((stream, _)) = listener.accept().await else { return };
@@ -216,6 +218,22 @@ pub fn channel_body() -> (mpsc::Sender<Bytes>, Body) {
 }
 
 struct Channel(mpsc::Receiver<Bytes>);
+
+/// A request body of exactly these frames, trailers included.
+pub fn frames(frames: Vec<Frame<Bytes>>) -> Body {
+    Frames(frames.into()).boxed()
+}
+
+struct Frames(std::collections::VecDeque<Frame<Bytes>>);
+
+impl hyper::body::Body for Frames {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
+        Poll::Ready(self.0.pop_front().map(Ok))
+    }
+}
 
 impl hyper::body::Body for Channel {
     type Data = Bytes;

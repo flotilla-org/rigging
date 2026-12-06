@@ -26,10 +26,10 @@
 
 use std::{
     collections::HashMap,
-    fs::{self, OpenOptions},
+    fs::{self, DirBuilder, OpenOptions},
     io::{self, Write},
     net::IpAddr,
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -73,9 +73,11 @@ impl Authority {
         Ok(Self { issuer, leaf_key, provider, leaves: Mutex::default() })
     }
 
-    /// A server configuration presenting a leaf for `host` and offering `alpn`.
-    pub fn server_config(&self, host: &str, alpn: Vec<Vec<u8>>) -> io::Result<Arc<ServerConfig>> {
-        let leaf = self.leaf(host)?;
+    /// A server configuration presenting a leaf for `host` and offering
+    /// `alpn`. Only leaves for destinations a client named are kept, so
+    /// names clients choose cannot grow the cache.
+    pub fn server_config(&self, host: &str, keep: bool, alpn: Vec<Vec<u8>>) -> io::Result<Arc<ServerConfig>> {
+        let leaf = if keep { self.leaf(host)? } else { self.certified(host)? };
         let mut config = ServerConfig::builder_with_provider(self.provider.clone())
             .with_safe_default_protocol_versions()
             .map_err(io::Error::other)?
@@ -86,18 +88,22 @@ impl Authority {
     }
 
     fn leaf(&self, host: &str) -> io::Result<CertifiedKey> {
-        let mut leaves = self.leaves.lock().expect("leaf cache");
-        if let Some((minted, leaf)) = leaves.get(host)
+        if let Some((minted, leaf)) = self.leaves.lock().expect("leaf cache").get(host)
             && minted.elapsed() < LEAF_REUSE
         {
             return Ok(leaf.clone());
         }
+        // Minted without the lock held; two connections racing mint twice.
+        let leaf = self.certified(host)?;
+        self.leaves.lock().expect("leaf cache").insert(host.to_owned(), (Instant::now(), leaf.clone()));
+        Ok(leaf)
+    }
+
+    fn certified(&self, host: &str) -> io::Result<CertifiedKey> {
         let certificate = self.mint(host)?;
         let key = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(self.leaf_key.serialize_der()));
         let key = self.provider.key_provider.load_private_key(key).map_err(io::Error::other)?;
-        let leaf = CertifiedKey::new(vec![certificate], key);
-        leaves.insert(host.to_owned(), (Instant::now(), leaf.clone()));
-        Ok(leaf)
+        Ok(CertifiedKey::new(vec![certificate], key))
     }
 
     fn mint(&self, host: &str) -> io::Result<CertificateDer<'static>> {
@@ -135,8 +141,10 @@ where
 }
 
 /// Writes a new CA's certificate and key (mode 0600) into `directory`, as
-/// `ca.pem` and `ca.key`, and returns their paths.
+/// `ca.pem` and `ca.key`, and returns their paths. A missing directory is
+/// made with mode 0700.
 pub fn generate(directory: &Path, name: &str) -> io::Result<(PathBuf, PathBuf)> {
+    DirBuilder::new().recursive(true).mode(0o700).create(directory)?;
     let key = KeyPair::generate().map_err(io::Error::other)?;
     let mut params = CertificateParams::default();
     params.serial_number = Some(SerialNumber::from(random_u64()?));

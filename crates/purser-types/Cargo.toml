@@ -11,7 +11,7 @@ publish = false
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
-time = { version = "0.3", features = ["serde-well-known"] }
+time = { workspace = true, features = ["serde-well-known"] }
 reqwest = { workspace = true }
 http = { workspace = true }
 rigging-http-client = { path = "../rigging-http-client", default-features = false }
