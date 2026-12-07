@@ -304,6 +304,7 @@ pub fn client(destinations: Vec<Destination>, private: Vec<String>) -> Client {
         credential_sha256: hex(&Sha256::digest(SECRET)),
         destinations,
         private,
+        unnamed: None,
         lease_seconds: None,
     }
 }

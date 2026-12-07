@@ -45,7 +45,14 @@ Each destination a client names has an action:
   if the two sides differ. Bodies stream both ways as they arrive. An
   HTTP/1.1 upgrade (a WebSocket) gets an upstream connection of its own and,
   once both sides switch, is spliced as bytes.
-- `deny`, and every destination the client does not name: refused.
+- `deny`: refused.
+
+A destination the client does not name is refused, unless the client has
+`"unnamed": { "action": "tunnel", "ports": [443] }` (ports default to 443;
+`tunnel` is the only action allowed). Then it is tunnelled when its port is
+listed, still under the private-address rules below, so any public HTTPS host
+is reachable without being listed while named destinations keep their own
+action and bound credentials.
 
 Either way the upstream is connected before the `CONNECT` is answered, so a
 failure is a status, not a dropped connection. Every upstream connection goes
@@ -79,7 +86,8 @@ GET    /v1/status               -> { "boot_id", "version", "ca_pem" }
 GET    /v1/events?controller={id}   held JSON Lines stream; first event { "boot_id" }
 PUT    /v1/controllers/{id}/clients { "clients": ["<id>", …] }   the controller's others are deleted
 PUT    /v1/clients/{id}         { "controller", "group"?, "credential_sha256", "destinations": [{ "host", "port", "action" }],
-                                  "private"?: ["host:port"], "lease_seconds"? }
+                                  "private"?: ["host:port"], "unnamed"?: { "action": "tunnel", "ports"?: [443] },
+                                  "lease_seconds"? }
 PUT    /v1/credentials/{id}     { "destinations": ["host:port"], "header": { "name", "form": "bearer" | "basic" (+ "username") | "raw" },
                                   "material", "generation", "expires_at"? }
 PUT    /v1/bindings/{id}        { "client", "credential" }

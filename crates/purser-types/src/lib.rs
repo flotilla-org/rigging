@@ -66,6 +66,10 @@ pub struct Client {
     /// `host:port` destinations allowed to resolve to private addresses.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub private: Vec<String>,
+    /// What happens to a destination the client does not name. Absent, it
+    /// is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unnamed: Option<Unnamed>,
     /// How long the client is honoured after its controller's last stream
     /// closes. Defaults to the proxy's configured lease.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -78,6 +82,21 @@ pub struct Destination {
     pub host: String,
     pub port: u16,
     pub action: Action,
+}
+
+/// Destinations a client does not name, on these ports, get this action.
+/// Only `tunnel` is accepted, and a private address is still reached only
+/// when the client lists the destination in `private`.
+#[derive(Serialize, Deserialize, Clone, Debug, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Unnamed {
+    pub action: Action,
+    #[serde(default = "https_port")]
+    pub ports: Vec<u16>,
+}
+
+fn https_port() -> Vec<u16> {
+    vec![443]
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Eq, PartialEq, Hash)]

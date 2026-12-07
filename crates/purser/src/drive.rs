@@ -13,7 +13,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use purser_types::{Binding, Client, Control, Credential, Destination, Events, Header, Material};
+use purser_types::{Binding, Client, Control, Credential, Destination, Events, Header, Material, Unnamed};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
@@ -47,6 +47,9 @@ pub struct DriveConfig {
     pub private: Vec<String>,
     #[serde(rename = "destination")]
     pub destinations: Vec<Destination>,
+    /// What happens to destinations not named; absent, they are refused.
+    #[serde(default)]
+    pub unnamed: Option<Unnamed>,
     pub credential: CredentialFile,
     #[serde(default)]
     pub harness: Harness,
@@ -249,6 +252,7 @@ impl Kept {
             credential_sha256: hex(&Sha256::digest(self.secret.as_bytes())),
             destinations: config.destinations.clone(),
             private: config.private.clone(),
+            unnamed: config.unnamed.clone(),
             lease_seconds: config.lease_seconds,
         };
         control.put_client(&config.client, &client).await.map_err(io::Error::other)?;

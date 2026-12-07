@@ -46,6 +46,8 @@ struct ClientEntry {
     hash: [u8; 32],
     destinations: HashMap<Target, Action>,
     private: HashSet<Target>,
+    /// Ports on which a destination the client does not name is tunnelled.
+    unnamed: HashSet<u16>,
     lease: Duration,
     /// New connections are refused from here on; none while the
     /// controller has a stream open.
@@ -122,6 +124,14 @@ impl Registry {
             .map(|text| destination(text))
             .collect::<Option<_>>()
             .ok_or(PutError::Invalid("a private destination is not host:port"))?;
+        let unnamed = match &spec.unnamed {
+            None => HashSet::new(),
+            Some(unnamed) if unnamed.action != Action::Tunnel => {
+                return Err(PutError::Invalid("a destination the client does not name may only be tunnelled"));
+            }
+            Some(unnamed) if unnamed.ports.is_empty() => return Err(PutError::Invalid("unnamed needs at least one port")),
+            Some(unnamed) => unnamed.ports.iter().copied().collect(),
+        };
         if spec.controller.is_empty() {
             return Err(PutError::Invalid("the controller id is empty"));
         }
@@ -147,7 +157,7 @@ impl Registry {
                 (watch::Sender::new(None), state.epochs)
             }
         };
-        state.clients.insert(id.to_owned(), ClientEntry { spec, hash, destinations, private, lease, expires: None, close, epoch });
+        state.clients.insert(id.to_owned(), ClientEntry { spec, hash, destinations, private, unnamed, lease, expires: None, close, epoch });
         Ok(())
     }
 
@@ -274,7 +284,11 @@ impl Registry {
             return Err(Admit::Unauthenticated);
         }
         let not_named = || Admit::NotNamed { client: id.clone(), group: entry.spec.group.clone() };
-        let action = *entry.destinations.get(target).ok_or_else(not_named)?;
+        let action = match entry.destinations.get(target) {
+            Some(action) => *action,
+            None if entry.unnamed.contains(&target.1) => Action::Tunnel,
+            None => return Err(not_named()),
+        };
         Ok(Admission {
             group: entry.spec.group.clone(),
             action,

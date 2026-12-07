@@ -186,3 +186,63 @@ async fn connect_over_the_unix_listener_is_served_as_over_tcp() {
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(header_values(&json(response).await, "authorization"), ["Bearer real-token"]);
 }
+
+/// A client that names only `localhost:1`, and tunnels destinations it does
+/// not name on `ports`, with `private` destinations allowed loopback.
+async fn unnamed_client(lab: &Lab, ports: Vec<u16>, private: Vec<String>) {
+    let mut unnamed = client(vec![terminate("localhost:1")], private);
+    unnamed.unnamed = Some(purser_types::Unnamed { action: Action::Tunnel, ports });
+    lab.control.put_client("harness", &unnamed).await.expect("client");
+}
+
+// Loopback stands in for a public host: the lab lets it count as private, so
+// the destination is listed in `private` to pass the address check.
+#[tokio::test]
+async fn a_destination_the_client_does_not_name_is_tunnelled_when_the_client_allows_its_port() {
+    let lab = Lab::start().await;
+    let upstream = lab.upstream(&[b"http/1.1"], echo_headers()).await;
+    unnamed_client(&lab, vec![upstream.address.port()], vec![upstream.authority()]).await;
+
+    let (head, stream) = lab.connect(&upstream.authority(), Some(("harness", SECRET))).await;
+    assert_eq!(head.status, 200);
+    let tls = tls_over(stream, &lab.upstream_certificate, "localhost", &[b"http/1.1"]).await.expect("upstream's own TLS");
+    let request = Request::get("/").header("host", upstream.authority()).body(full("")).expect("request");
+    let response = http1(tls).await.send_request(request).await.expect("response");
+
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_destination_the_client_does_not_name_on_another_port_is_refused() {
+    let lab = Lab::start().await;
+    let upstream = lab.upstream(&[b"http/1.1"], echo_headers()).await;
+    unnamed_client(&lab, vec![443], vec![upstream.authority()]).await;
+
+    let (head, _) = lab.connect(&upstream.authority(), Some(("harness", SECRET))).await;
+
+    assert_eq!(head.status, 403);
+    assert!(head.header("proxy-status").is_some_and(|value| value.contains("not named")));
+}
+
+#[tokio::test]
+async fn a_destination_the_client_does_not_name_is_refused_when_it_resolves_to_a_private_address() {
+    let lab = Lab::start().await;
+    let upstream = lab.upstream(&[b"http/1.1"], echo_headers()).await;
+    unnamed_client(&lab, vec![upstream.address.port()], vec![]).await;
+
+    let (head, _) = lab.connect(&upstream.authority(), Some(("harness", SECRET))).await;
+
+    assert_eq!(head.status, 403);
+    assert!(head.header("proxy-status").is_some_and(|value| value.contains("destination_ip_prohibited")));
+}
+
+#[tokio::test]
+async fn a_client_may_not_terminate_destinations_it_does_not_name() {
+    let lab = Lab::start().await;
+    let mut unnamed = client(vec![], vec![]);
+    unnamed.unnamed = Some(purser_types::Unnamed { action: Action::Terminate, ports: vec![443] });
+
+    let refused = lab.control.put_client("harness", &unnamed).await.expect_err("refused");
+
+    assert_eq!(refused.status(), Some(400));
+}
