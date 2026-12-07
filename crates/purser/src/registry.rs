@@ -71,6 +71,8 @@ pub enum PutError {
     Conflict(&'static str),
     /// The client's controller has no event stream open.
     NotConnected,
+    /// The id is held by a client of another controller.
+    OtherController,
 }
 
 /// A client let through `CONNECT`.
@@ -120,6 +122,9 @@ impl Registry {
             .map(|text| destination(text))
             .collect::<Option<_>>()
             .ok_or(PutError::Invalid("a private destination is not host:port"))?;
+        if spec.controller.is_empty() {
+            return Err(PutError::Invalid("the controller id is empty"));
+        }
         let lease = spec.lease_seconds.map(Duration::from_secs).unwrap_or(self.lease);
         let mut state = self.state();
         if !state.controllers.contains_key(&spec.controller) {
@@ -128,6 +133,9 @@ impl Registry {
         // Clients whose connections have all closed are forgotten.
         let now = Instant::now();
         state.clients.retain(|_, held| held.close.borrow().is_none_or(|close| now < close));
+        if state.clients.get(id).is_some_and(|held| held.spec.controller != spec.controller) {
+            return Err(PutError::OtherController);
+        }
         // A put again lifts the deadline of the connections already open.
         let (close, epoch) = match state.clients.remove(id) {
             Some(held) => {

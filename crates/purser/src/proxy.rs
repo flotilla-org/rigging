@@ -42,7 +42,11 @@ pub async fn serve(listener: Listener, shared: Arc<Shared>, lifetime: Lifetime) 
                     tokio::spawn(connection(stream, peer.to_string(), shared.clone(), lifetime.clone()));
                 }),
                 Listener::Unix(listener) => listener.accept().await.map(|stream| {
-                    tokio::spawn(connection(stream, "unix".into(), shared.clone(), lifetime.clone()));
+                    let peer = match stream.peer_cred() {
+                        Ok(peer) => format!("unix uid={} pid={}", peer.uid(), peer.pid().unwrap_or_default()),
+                        Err(_) => "unix".into(),
+                    };
+                    tokio::spawn(connection(stream, peer, shared.clone(), lifetime.clone()));
                 }),
             }
         };

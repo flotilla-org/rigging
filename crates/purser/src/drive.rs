@@ -115,13 +115,14 @@ pub async fn run(config: DriveConfig, env_file: Option<&Path>, command: &[String
         if let Some(path) = env_file {
             write_env_file(path, driver.env())?;
         }
+        // Before the child, so a signal never meets the default action.
+        let mut hangup = signal(SignalKind::hangup())?;
+        let mut terminate = signal(SignalKind::terminate())?;
         let mut child = match command.split_first() {
             Some((program, arguments)) => Some(Command::new(program).args(arguments).envs(driver.env()).spawn()?),
             None => None,
         };
         let reload = driver.reload.clone();
-        let mut hangup = signal(SignalKind::hangup())?;
-        let mut terminate = signal(SignalKind::terminate())?;
         let outcome = loop {
             tokio::select! {
                 status = async {
@@ -155,7 +156,8 @@ pub struct Driver {
     config: Arc<DriveConfig>,
     env: BTreeMap<String, String>,
     reload: Arc<Notify>,
-    keeper: JoinHandle<io::Error>,
+    /// `None` once it has given up and [`Driver::failed`] has said so.
+    keeper: Option<JoinHandle<io::Error>>,
 }
 
 impl Driver {
@@ -167,7 +169,7 @@ impl Driver {
         let env = harness_env(&config, &state.secret);
         let reload = Arc::new(Notify::new());
         let keeper = tokio::spawn(keep(control, config.clone(), state, events, reload.clone()));
-        Ok(Self { config, env, reload, keeper })
+        Ok(Self { config, env, reload, keeper: Some(keeper) })
     }
 
     /// The harness's variables.
@@ -181,15 +183,19 @@ impl Driver {
         self.reload.notify_one();
     }
 
-    /// Resolves if the driver gives up keeping the objects. Await it at most
-    /// until it resolves once.
+    /// Resolves if the driver gives up keeping the objects; after that, never again.
     pub async fn failed(&mut self) -> io::Error {
-        (&mut self.keeper).await.unwrap_or_else(io::Error::other)
+        let Some(keeper) = self.keeper.as_mut() else { return std::future::pending().await };
+        let error = keeper.await.unwrap_or_else(io::Error::other);
+        self.keeper = None;
+        error
     }
 
     /// Stops keeping the objects and deletes them.
     pub async fn stop(self) {
-        self.keeper.abort();
+        if let Some(keeper) = self.keeper {
+            keeper.abort();
+        }
         if let Ok(control) = Control::new(&self.config.control_socket) {
             take_down(&control, &self.config).await;
         }

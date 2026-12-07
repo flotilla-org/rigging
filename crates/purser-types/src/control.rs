@@ -70,6 +70,9 @@ impl Control {
             let mut body = Vec::new();
             while let Some(chunk) = events.body.chunk().await.map_err(ControlError::Transport)? {
                 body.extend_from_slice(&chunk);
+                if body.len() > MAX_LINE {
+                    break;
+                }
             }
             return Err(refused(status.as_u16(), &body));
         }
@@ -129,6 +132,9 @@ impl Control {
     }
 }
 
+/// The most bytes read of one event, or of a refusal's body.
+const MAX_LINE: usize = 64 * 1024;
+
 /// A controller's open event stream.
 pub struct Events {
     body: StreamingBody,
@@ -156,6 +162,9 @@ impl Events {
                     continue;
                 }
                 return Ok(Some(line));
+            }
+            if self.buffer.len() > MAX_LINE {
+                return Err(ControlError::Transport("an event is longer than the limit".into()));
             }
             match self.body.chunk().await.map_err(ControlError::Transport)? {
                 Some(chunk) => self.buffer.extend_from_slice(&chunk),

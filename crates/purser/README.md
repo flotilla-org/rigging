@@ -96,8 +96,9 @@ clients do not expire; when the last closes, each client's lease starts
 (`lease_seconds`), and a stream opened again before it lapses cancels it.
 On every (re)connect a controller puts its objects again and then its full
 set of clients, and purser deletes that controller's clients the set leaves
-out. The stream ends when the proxy stops. Deleting a client never deletes
-a credential.
+out. The stream ends when the proxy stops. Client ids are global: a put of
+an id another controller's client holds is refused (409). Deleting a client
+never deletes a credential.
 
 Once a lease lapses the client's new connections are refused (407), and its
 open ones (tunnels, terminated connections, upgrades) close after
@@ -124,8 +125,9 @@ variables set; without a command it waits for a signal. `--env-file` writes
 the same variables (mode 0600) for a harness started elsewhere. It is the
 client's controller (`controller`, the client's id by default): it holds the
 event stream open, and when the stream ends it connects again at once and
-puts everything again (with the same client secret) and its full set. After
-`reconnect_limit` (3) failures in a row it gives up and stops the harness.
+puts everything again (with the same client secret) and its full set. There
+is no pause between attempts, so after `reconnect_limit` (3) failures in a
+row, which a purser restart can cause, it gives up and stops the harness.
 On SIGHUP, and on every reconnect, it reads the material file and puts the
 credential with a newer generation (milliseconds since the epoch) if it
 changed. The objects are deleted when it ends.

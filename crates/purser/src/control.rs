@@ -6,7 +6,7 @@ use std::{collections::HashSet, convert::Infallible, sync::Arc};
 use axum::{
     Router,
     body::{Body, Bytes},
-    extract::{Path, Query, State},
+    extract::{Path, Query, State, rejection::QueryRejection},
     http::{StatusCode, header::CONTENT_TYPE},
     response::{IntoResponse, Response},
     routing::{get, put},
@@ -58,7 +58,11 @@ impl Drop for Held {
 }
 
 /// JSON Lines: `{ "boot_id" }`, then nothing until the proxy stops.
-async fn events(State(shared): Proxy, Query(query): Query<EventsQuery>) -> Response {
+async fn events(State(shared): Proxy, query: Result<Query<EventsQuery>, QueryRejection>) -> Response {
+    let query = match query {
+        Ok(Query(query)) if !query.controller.is_empty() => query,
+        _ => return BadBody("the query needs controller=<id>".into()).into_response(),
+    };
     let first = match JSON.encode_item(&Connected { boot_id: shared.boot_id.clone() }) {
         Ok(first) => first,
         Err(error) => return JSON.error_code(StatusCode::INTERNAL_SERVER_ERROR, "encoding", error),
@@ -132,7 +136,7 @@ async fn delete_binding(State(shared): Proxy, Path(id): Path<String>) -> Respons
     deleted(shared.registry.delete_binding(&id))
 }
 
-/// A body that is not the object its route puts.
+/// A body or query that is not what its route takes.
 struct BadBody(String);
 
 impl IntoResponse for BadBody {
@@ -154,6 +158,9 @@ fn refusal(error: PutError) -> Response {
     match error {
         PutError::Invalid(message) => JSON.error_code(StatusCode::BAD_REQUEST, "invalid", message),
         PutError::Conflict(message) => JSON.error_code(StatusCode::CONFLICT, "stale_generation", message),
+        PutError::OtherController => {
+            JSON.error_code(StatusCode::CONFLICT, "other_controller", "the client id belongs to another controller")
+        }
         PutError::NotConnected => {
             JSON.error_code(StatusCode::CONFLICT, "controller_not_connected", "the client's controller has no event stream open")
         }
