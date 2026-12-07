@@ -20,7 +20,7 @@ use time::OffsetDateTime;
 use tokio::{
     process::Command,
     signal::unix::{SignalKind, signal},
-    sync::Notify,
+    sync::{mpsc, oneshot},
     task::JoinHandle,
 };
 use tracing::{info, warn};
@@ -122,7 +122,7 @@ pub async fn run(config: DriveConfig, env_file: Option<&Path>, command: &[String
             Some((program, arguments)) => Some(Command::new(program).args(arguments).envs(driver.env()).spawn()?),
             None => None,
         };
-        let reload = driver.reload.clone();
+        let reloads = driver.reloads.clone();
         let outcome = loop {
             tokio::select! {
                 status = async {
@@ -131,7 +131,9 @@ pub async fn run(config: DriveConfig, env_file: Option<&Path>, command: &[String
                         None => std::future::pending().await,
                     }
                 } => return status.map(Some),
-                _ = hangup.recv() => reload.notify_one(),
+                _ = hangup.recv() => if let Err(error) = reload(&reloads).await {
+                    warn!(%error, "reading or putting the material failed");
+                },
                 result = tokio::signal::ctrl_c() => break result.map(|()| None),
                 _ = terminate.recv() => break Ok(None),
                 error = driver.failed() => break Err(error),
@@ -155,7 +157,7 @@ pub async fn run(config: DriveConfig, env_file: Option<&Path>, command: &[String
 pub struct Driver {
     config: Arc<DriveConfig>,
     env: BTreeMap<String, String>,
-    reload: Arc<Notify>,
+    reloads: mpsc::Sender<Reload>,
     /// `None` once it has given up and [`Driver::failed`] has said so.
     keeper: Option<JoinHandle<io::Error>>,
 }
@@ -167,9 +169,9 @@ impl Driver {
         let mut state = Kept { secret: secret()?, material: String::new(), generation: 0 };
         let events = state.connect(&control, &config).await?;
         let env = harness_env(&config, &state.secret);
-        let reload = Arc::new(Notify::new());
-        let keeper = tokio::spawn(keep(control, config.clone(), state, events, reload.clone()));
-        Ok(Self { config, env, reload, keeper: Some(keeper) })
+        let (reloads, requests) = mpsc::channel(1);
+        let keeper = tokio::spawn(keep(control, config.clone(), state, events, requests));
+        Ok(Self { config, env, reloads, keeper: Some(keeper) })
     }
 
     /// The harness's variables.
@@ -179,8 +181,8 @@ impl Driver {
 
     /// Reads the material file again, and puts the credential with a newer
     /// generation if it changed.
-    pub fn reload(&self) {
-        self.reload.notify_one();
+    pub async fn reload(&self) -> io::Result<()> {
+        reload(&self.reloads).await
     }
 
     /// Resolves if the driver gives up keeping the objects; after that, never again.
@@ -269,16 +271,22 @@ impl Kept {
 
 /// Holds the stream, reconnecting when it ends; returns once reconnecting
 /// has failed `reconnect_limit` times in a row.
-async fn keep(control: Control, config: Arc<DriveConfig>, mut state: Kept, mut events: Events, reload: Arc<Notify>) -> io::Error {
+async fn keep(
+    control: Control,
+    config: Arc<DriveConfig>,
+    mut state: Kept,
+    mut events: Events,
+    mut reloads: mpsc::Receiver<Reload>,
+) -> io::Error {
     loop {
         let ended = events.ended();
         tokio::pin!(ended);
         let error = loop {
             tokio::select! {
                 error = &mut ended => break error,
-                () = reload.notified() => if let Err(error) = state.reload(&control, &config).await {
-                    warn!(%error, "reading or putting the material failed");
-                },
+                Some(done) = reloads.recv() => {
+                    let _ = done.send(state.reload(&control, &config).await);
+                }
             }
         };
         info!(%error, "the event stream ended; connecting again");
@@ -296,6 +304,16 @@ async fn keep(control: Control, config: Arc<DriveConfig>, mut state: Kept, mut e
             }
         };
     }
+}
+
+/// A request to read the material again, answered once it is put.
+type Reload = oneshot::Sender<io::Result<()>>;
+
+async fn reload(reloads: &mpsc::Sender<Reload>) -> io::Result<()> {
+    let (done, answer) = oneshot::channel();
+    let gone = || io::Error::other("the driver has stopped keeping its objects");
+    reloads.send(done).await.map_err(|_| gone())?;
+    answer.await.map_err(|_| gone())?
 }
 
 async fn take_down(control: &Control, config: &DriveConfig) {

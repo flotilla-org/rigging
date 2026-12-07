@@ -6,17 +6,15 @@ use std::time::Duration;
 
 use common::*;
 use purser_types::Client;
+// Time is paused: a sleep moves the clock only once every task and socket is
+// idle, so a closed stream has been seen before its lease is counted.
 use tokio::time::sleep;
 
 /// A client under `controller` with a one-second lease, which may tunnel to `authority`.
 fn leased(controller: &str, authority: &str) -> Client {
-    leased_for(controller, authority, 1)
-}
-
-fn leased_for(controller: &str, authority: &str, seconds: u64) -> Client {
     let mut leased = client(vec![destination(authority, purser_types::Action::Tunnel)], vec![authority.into()]);
     leased.controller = controller.into();
-    leased.lease_seconds = Some(seconds);
+    leased.lease_seconds = Some(1);
     leased
 }
 
@@ -29,7 +27,7 @@ async fn listener() -> (String, tokio::task::JoinHandle<()>) {
     (format!("localhost:{}", address.port()), task)
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_client_outlives_its_lease_while_its_controllers_stream_is_open() {
     let lab = Lab::start().await;
     let (authority, _server) = listener().await;
@@ -40,22 +38,22 @@ async fn a_client_outlives_its_lease_while_its_controllers_stream_is_open() {
     assert_eq!(status(&lab, "harness", &authority).await, 200);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn reconnecting_within_the_lease_cancels_it() {
     let mut lab = Lab::start().await;
     let (authority, _server) = listener().await;
-    lab.control.put_client("harness", &leased_for(CONTROLLER, &authority, 2)).await.expect("client");
+    lab.control.put_client("harness", &leased(CONTROLLER, &authority)).await.expect("client");
 
     drop(lab.held.take());
     let (_, again) = lab.control.events(CONTROLLER).await.expect("reconnected");
-    sleep(Duration::from_millis(2500)).await;
+    sleep(Duration::from_millis(1500)).await;
     let admitted = status(&lab, "harness", &authority).await;
     drop(again);
 
     assert_eq!(admitted, 200);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_full_set_put_deletes_the_controllers_other_clients_only() {
     let lab = Lab::start().await;
     let (authority, _server) = listener().await;
@@ -72,7 +70,7 @@ async fn a_full_set_put_deletes_the_controllers_other_clients_only() {
     assert_eq!(status(&lab, "elsewhere", &authority).await, 200);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn the_streams_first_event_carries_the_boot_id() {
     let lab = Lab::start().await;
 
@@ -81,7 +79,7 @@ async fn the_streams_first_event_carries_the_boot_id() {
     assert_eq!(connected.boot_id, lab.proxy.boot_id());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_client_put_is_refused_while_its_controller_has_no_stream_open() {
     let lab = Lab::start().await;
     let (authority, _server) = listener().await;
@@ -91,7 +89,7 @@ async fn a_client_put_is_refused_while_its_controller_has_no_stream_open() {
     assert_eq!(refused.status(), Some(409));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn the_status_carries_the_ca_certificate_harnesses_trust() {
     let lab = Lab::start().await;
 
@@ -100,7 +98,7 @@ async fn the_status_carries_the_ca_certificate_harnesses_trust() {
     assert_eq!(status.ca_pem, std::fs::read_to_string(lab.proxy_ca()).expect("CA"));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn the_lease_starts_only_when_the_controllers_last_stream_closes() {
     let mut lab = Lab::start().await;
     let (authority, _server) = listener().await;
@@ -118,7 +116,7 @@ async fn the_lease_starts_only_when_the_controllers_last_stream_closes() {
     assert_eq!(after_both_closed, 407);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_client_whose_lease_lapsed_stays_lapsed_when_its_controller_reconnects() {
     let mut lab = Lab::start().await;
     let (authority, _server) = listener().await;
@@ -131,7 +129,7 @@ async fn a_client_whose_lease_lapsed_stays_lapsed_when_its_controller_reconnects
     assert_eq!(status(&lab, "harness", &authority).await, 407);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_client_put_may_not_take_an_id_another_controller_holds() {
     let lab = Lab::start().await;
     let (authority, _server) = listener().await;

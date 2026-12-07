@@ -37,6 +37,7 @@ getrandom = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 hyper-util = { workspace = true, features = ["tokio", "server-auto", "http1", "http2"] }
 tracing-subscriber = { workspace = true }
 
