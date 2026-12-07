@@ -92,8 +92,8 @@ async fn a_credential_put_must_be_identical_or_of_a_newer_generation() {
 }
 
 #[tokio::test]
-async fn a_lapsed_lease_refuses_new_connections_and_closes_open_ones_after_the_grace() {
-    let lab = Lab::start_with(|config| config.grace_seconds = 1).await;
+async fn closing_the_controllers_stream_starts_the_lease_whose_lapse_refuses_new_connections_and_closes_open_ones() {
+    let mut lab = Lab::start_with(|config| config.grace_seconds = 1).await;
     let (tunnelled, _server) = echo_server().await;
     let upstream = lab.upstream(&[b"http/1.1"], echo_headers()).await;
     let destinations = vec![destination(&tunnelled, Action::Tunnel), terminate(&upstream.authority())];
@@ -105,6 +105,7 @@ async fn a_lapsed_lease_refuses_new_connections_and_closes_open_ones_after_the_g
     let (head, mut terminated) = lab.connect(&upstream.authority(), Some(("harness", SECRET))).await;
     assert_eq!(head.status, 200);
 
+    drop(lab.held.take());
     sleep(Duration::from_millis(1300)).await;
     let (refused, _) = lab.connect(&tunnelled, Some(("harness", SECRET))).await;
     let open_in_grace = echoes(&mut tunnel).await;
@@ -159,37 +160,12 @@ fn driver_client(driver: &Driver) -> (String, String) {
 }
 
 #[tokio::test]
-async fn a_restarted_proxy_refuses_the_client_until_the_driver_puts_it_again() {
-    let mut lab = Lab::start().await;
-    let upstream = lab.upstream(&[b"http/1.1"], echo_headers()).await;
-    let work = private_dir(lab.dir.path(), "driver");
-    std::fs::write(work.join("token"), "real-token").expect("material");
-    let driver = Driver::start(drive_config(&lab, &upstream, &work.join("token"), "poll_seconds = 1")).await.expect("driver");
-    let (id, secret) = driver_client(&driver);
-
-    lab = lab.restart().await;
-    let (refused, _) = lab.connect(&upstream.authority(), Some((&id, &secret))).await;
-    let deadline = Instant::now() + PATIENCE;
-    let readmitted = loop {
-        let (head, _) = lab.connect(&upstream.authority(), Some((&id, &secret))).await;
-        if head.status == 200 || Instant::now() > deadline {
-            break head.status;
-        }
-        sleep(Duration::from_millis(100)).await;
-    };
-    driver.stop().await;
-
-    assert_eq!(refused.status, 407);
-    assert_eq!(readmitted, 200);
-}
-
-#[tokio::test]
-async fn the_driver_puts_a_newer_generation_when_the_material_file_changes() {
+async fn the_driver_puts_a_newer_generation_when_told_the_material_file_changed() {
     let lab = Lab::start().await;
     let upstream = lab.upstream(&[b"http/1.1"], echo_headers()).await;
     let work = private_dir(lab.dir.path(), "driver");
     std::fs::write(work.join("token"), "one").expect("material");
-    let driver = Driver::start(drive_config(&lab, &upstream, &work.join("token"), "poll_seconds = 1")).await.expect("driver");
+    let driver = Driver::start(drive_config(&lab, &upstream, &work.join("token"), "")).await.expect("driver");
     let (id, secret) = driver_client(&driver);
     let injected = || async {
         let (head, stream) = lab.connect(&upstream.authority(), Some((&id, &secret))).await;
@@ -203,6 +179,7 @@ async fn the_driver_puts_a_newer_generation_when_the_material_file_changes() {
     let before = injected().await;
 
     std::fs::write(work.join("token"), "two").expect("new material");
+    driver.reload();
     let deadline = Instant::now() + PATIENCE;
     let after = loop {
         let after = injected().await;
@@ -218,20 +195,17 @@ async fn the_driver_puts_a_newer_generation_when_the_material_file_changes() {
 }
 
 #[tokio::test]
-async fn the_driver_renews_its_clients_lease() {
+async fn the_driver_gives_up_once_reconnecting_has_failed_its_limit() {
     let lab = Lab::start().await;
     let upstream = lab.upstream(&[b"http/1.1"], echo_headers()).await;
     let work = private_dir(lab.dir.path(), "driver");
     std::fs::write(work.join("token"), "one").expect("material");
-    let config = drive_config(&lab, &upstream, &work.join("token"), "poll_seconds = 1\nlease_seconds = 2");
-    let driver = Driver::start(config).await.expect("driver");
-    let (id, secret) = driver_client(&driver);
+    let mut driver = Driver::start(drive_config(&lab, &upstream, &work.join("token"), "")).await.expect("driver");
 
-    sleep(Duration::from_millis(4500)).await;
-    let (head, _) = lab.connect(&upstream.authority(), Some((&id, &secret))).await;
-    driver.stop().await;
+    lab.proxy.stop().await.expect("stopped");
+    let failed = timeout(PATIENCE, driver.failed()).await;
 
-    assert_eq!(head.status, 200);
+    assert!(failed.is_ok(), "the driver is still trying");
 }
 
 #[tokio::test]

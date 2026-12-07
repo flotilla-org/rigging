@@ -165,3 +165,24 @@ async fn an_http2_request_whose_host_disagrees_with_its_authority_is_answered_wi
     assert_eq!(agreeing.status(), StatusCode::OK);
     assert_eq!(disagreeing.status(), StatusCode::MISDIRECTED_REQUEST);
 }
+
+#[tokio::test]
+async fn connect_over_the_unix_listener_is_served_as_over_tcp() {
+    let lab = Lab::start_with(|config| {
+        config.listen = None;
+        config.proxy_socket = Some(config.control_socket.with_file_name("proxy.sock"));
+    })
+    .await;
+    let upstream = lab.upstream(&[b"http/1.1"], echo_headers()).await;
+    bound_client(&lab, vec![terminate(&upstream.authority())], &upstream.authority()).await;
+
+    let socket = tokio::net::UnixStream::connect(lab.config.proxy_socket.as_ref().expect("socket")).await.expect("proxy reachable");
+    let (head, stream) = connect_over(socket, &upstream.authority(), Some(("harness", SECRET))).await;
+    assert_eq!(head.status, 200);
+    let tls = tls_over(stream, lab.proxy_ca(), "localhost", &[b"http/1.1"]).await.expect("TLS through the proxy");
+    let request = Request::get("/").header("host", upstream.authority()).header("authorization", "Bearer placeholder");
+    let response = http1(tls).await.send_request(request.body(full("")).expect("request")).await.expect("response");
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(header_values(&json(response).await, "authorization"), ["Bearer real-token"]);
+}

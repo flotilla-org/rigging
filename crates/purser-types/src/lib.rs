@@ -9,7 +9,7 @@ use time::OffsetDateTime;
 
 mod control;
 
-pub use control::{Control, ControlError};
+pub use control::{Control, ControlError, Events};
 
 pub const STATUS: &str = "/v1/status";
 /// Followed by `/{id}`.
@@ -18,20 +18,45 @@ pub const CLIENTS: &str = "/v1/clients";
 pub const CREDENTIALS: &str = "/v1/credentials";
 /// Followed by `/{id}`.
 pub const BINDINGS: &str = "/v1/bindings";
+/// Followed by `?controller={id}`.
+pub const EVENTS: &str = "/v1/events";
+/// Followed by `/{id}/clients`.
+pub const CONTROLLERS: &str = "/v1/controllers";
 
 /// `GET /v1/status`. The boot id changes whenever the proxy starts, and a
-/// start forgets every object, so a driver that sees a new one puts its
-/// objects again.
+/// start forgets every object.
 #[derive(Serialize, Deserialize, Clone, Debug, Eq, PartialEq)]
 pub struct Status {
     pub boot_id: String,
     pub version: String,
+    /// The CA certificate harnesses trust for terminated destinations.
+    pub ca_pem: String,
+}
+
+/// The first event of `GET /v1/events?controller={id}`, a JSON Lines stream
+/// held open for as long as the controller wants its clients kept. A
+/// controller that sees a new boot id puts its objects again.
+#[derive(Serialize, Deserialize, Clone, Debug, Eq, PartialEq)]
+pub struct Connected {
+    pub boot_id: String,
+}
+
+/// `PUT /v1/controllers/{id}/clients`: every client the controller keeps.
+/// The controller's other clients are deleted.
+#[derive(Serialize, Deserialize, Clone, Debug, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ClientSet {
+    pub clients: Vec<String>,
 }
 
 /// `PUT /v1/clients/{id}`: one harness, the destinations it may reach and how.
 #[derive(Serialize, Deserialize, Clone, Debug, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Client {
+    /// The controller keeping this client: while one of its event streams is
+    /// open the client does not expire, and its lease runs from the moment
+    /// the last one closes. A put is refused while none is open.
+    pub controller: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
     /// Lowercase hex SHA-256 of the secret the client sends as the password
@@ -41,7 +66,8 @@ pub struct Client {
     /// `host:port` destinations allowed to resolve to private addresses.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub private: Vec<String>,
-    /// Defaults to the proxy's configured lease.
+    /// How long the client is honoured after its controller's last stream
+    /// closes. Defaults to the proxy's configured lease.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lease_seconds: Option<u64>,
 }
@@ -73,13 +99,6 @@ impl Action {
             Self::Deny => "deny",
         }
     }
-}
-
-/// The answer to a client put.
-#[derive(Serialize, Deserialize, Clone, Debug, Eq, PartialEq)]
-pub struct Lease {
-    #[serde(with = "time::serde::rfc3339")]
-    pub lease_expires_at: OffsetDateTime,
 }
 
 /// `PUT /v1/credentials/{id}`: a header value the proxy writes on requests to
