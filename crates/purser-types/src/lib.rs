@@ -206,6 +206,15 @@ mod tests {
     }
 
     #[test]
+    fn unnamed_ports_default_to_https_only_when_absent() {
+        let absent: Unnamed = serde_json::from_str(r#"{"action":"tunnel"}"#).expect("absent ports");
+        let empty: Unnamed = serde_json::from_str(r#"{"action":"tunnel","ports":[]}"#).expect("empty ports");
+
+        assert_eq!(absent.ports, [443]);
+        assert!(empty.ports.is_empty());
+    }
+
+    #[test]
     fn material_is_never_debugged() {
         let credential = Credential {
             destinations: vec![],

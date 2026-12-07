@@ -237,12 +237,15 @@ async fn a_destination_the_client_does_not_name_is_refused_when_it_resolves_to_a
 }
 
 #[tokio::test]
-async fn a_client_may_not_terminate_destinations_it_does_not_name() {
+async fn unnamed_destinations_that_would_terminate_or_name_no_port_are_refused_at_put() {
     let lab = Lab::start().await;
-    let mut unnamed = client(vec![], vec![]);
-    unnamed.unnamed = Some(purser_types::Unnamed { action: Action::Terminate, ports: vec![443] });
+    let lab = &lab;
+    let put = |action, ports| {
+        let mut unnamed = client(vec![], vec![]);
+        unnamed.unnamed = Some(purser_types::Unnamed { action, ports });
+        async move { lab.control.put_client("harness", &unnamed).await.expect_err("refused").status() }
+    };
 
-    let refused = lab.control.put_client("harness", &unnamed).await.expect_err("refused");
-
-    assert_eq!(refused.status(), Some(400));
+    assert_eq!(put(Action::Terminate, vec![443]).await, Some(400));
+    assert_eq!(put(Action::Tunnel, vec![]).await, Some(400));
 }

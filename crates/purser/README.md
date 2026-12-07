@@ -52,7 +52,11 @@ A destination the client does not name is refused, unless the client has
 `tunnel` is the only action allowed). Then it is tunnelled when its port is
 listed, still under the private-address rules below, so any public HTTPS host
 is reachable without being listed while named destinations keep their own
-action and bound credentials.
+action and bound credentials. Such a client is no longer limited to its
+named destinations: it may tunnel to any public host on those ports, each
+CONNECT logged with its destination. A named destination, `deny` included,
+is matched on host and port together, so a host denied on one port is still
+tunnelled on another port `unnamed` lists.
 
 Either way the upstream is connected before the `CONNECT` is answered, so a
 failure is a status, not a dropped connection. Every upstream connection goes
