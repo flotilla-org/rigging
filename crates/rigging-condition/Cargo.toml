@@ -19,7 +19,7 @@ thiserror = "2"
 cel = { version = "=0.15.0", default-features = false, features = ["chrono"] }
 chrono = { version = "0.4", default-features = false, features = ["alloc"] }
 hegeltest.workspace = true
-rusqlite = { version = "0.41", features = ["bundled"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
 serde_json = "1"
 
 [lints]

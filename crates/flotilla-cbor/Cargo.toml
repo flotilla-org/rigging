@@ -17,7 +17,8 @@ serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 
 [dev-dependencies]
-serde_json = "1"
+serde_json = { version = "1", features = ["alloc", "float_roundtrip", "raw_value"] }
+memchr = "2"
 
 [lints]
 workspace = true
