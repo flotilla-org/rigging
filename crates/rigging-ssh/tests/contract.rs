@@ -519,12 +519,7 @@ async fn concurrent_first_opens_are_independent() {
         return;
     }
     let f = Fixture::new().await;
-    isolated_child(
-        &f,
-        "concurrent_first_opens_are_independent",
-        "stall-slow-target",
-    )
-    .await;
+    isolated_child(&f, "concurrent_first_opens_are_independent", "stall-slow-target").await;
 }
 
 // Public session/listener values may outlive the runtime. Dropping them then
