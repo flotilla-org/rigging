@@ -1,0 +1,18 @@
+#!/bin/sh
+# Test shim for the ambient contract tests. It is a checked-in, never-written
+# file so exec cannot hit ETXTBSY from a concurrently forked write fd.
+if [ "$RIGGING_TEST_SHIM_MODE" = "stall-slow-target" ]; then
+for argument do
+    case "$argument" in
+        *slow-target*)
+            touch "$RIGGING_TEST_FIXTURE/entered"
+            count=0
+            while [ ! -f "$RIGGING_TEST_FIXTURE/release" ] && [ "$count" -lt 100 ]; do
+                sleep 0.05
+                count=$((count + 1))
+            done
+            ;;
+    esac
+done
+fi
+exec /usr/bin/ssh -F "$RIGGING_TEST_OPERATOR_CONFIG" "$@"
