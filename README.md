@@ -1,3 +1,5 @@
+> **This repository has moved into the flotilla monorepo, as `rigging/` in [flotilla-org/flotilla](https://github.com/flotilla-org/flotilla/tree/main/rigging).** Open pull requests there; pushes here are refused. Issues stay here for now.
+
 # rigging
 
 Shared leaf crates for the flotilla-org projects: flotilla, cleat, porthole,
